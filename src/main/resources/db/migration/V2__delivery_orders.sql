@@ -8,7 +8,6 @@ CREATE TABLE delivery_orders (
     tracking_code         VARCHAR(20)      NOT NULL UNIQUE,
     university_id         UUID             NOT NULL REFERENCES universities(id),
     requester_id          UUID             NOT NULL REFERENCES users(id),
-    seller_id             UUID             REFERENCES users(id),
     runner_id             UUID             REFERENCES users(id),
     pickup_landmark_id    UUID             REFERENCES campus_landmarks(id),
     dropoff_landmark_id   UUID             REFERENCES campus_landmarks(id),
@@ -25,7 +24,6 @@ CREATE TABLE delivery_orders (
     package_description   VARCHAR(280)     NOT NULL,
     payment_mode          VARCHAR(24)      NOT NULL, -- ESCROW | PAY_ON_DELIVERY
     currency              VARCHAR(3)       NOT NULL DEFAULT 'NGN',
-    item_amount_minor     BIGINT           NOT NULL DEFAULT 0 CHECK (item_amount_minor >= 0),
     delivery_fee_minor    BIGINT           NOT NULL CHECK (delivery_fee_minor > 0),
     commission_bps        INT              NOT NULL CHECK (commission_bps BETWEEN 0 AND 10000),
     status                VARCHAR(32)      NOT NULL,

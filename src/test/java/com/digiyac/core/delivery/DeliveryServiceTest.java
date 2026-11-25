@@ -1,9 +1,7 @@
 package com.digiyac.core.delivery;
 
 import com.digiyac.core.common.DomainException;
-import com.digiyac.core.common.Money;
 import com.digiyac.core.identity.AccountTier;
-import com.digiyac.core.identity.AuthenticatedUser;
 import com.digiyac.core.identity.IdentityFacade;
 import com.digiyac.core.identity.RunnerEligibility;
 import com.digiyac.core.identity.TransportMode;
@@ -27,8 +25,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class DeliveryServiceTest {
 
     private UUID campusId;
-    private UUID buyerId;
-    private UUID sellerId;
+    private UUID senderId;
     private UUID runnerId;
 
     private Map<UUID, DeliveryOrderEntity> orders;
@@ -39,8 +36,7 @@ class DeliveryServiceTest {
     @BeforeEach
     void setUp() {
         campusId = UUID.randomUUID();
-        buyerId = UUID.randomUUID();
-        sellerId = UUID.randomUUID();
+        senderId = UUID.randomUUID();
         runnerId = UUID.randomUUID();
 
         orders = new HashMap<>();
@@ -80,7 +76,7 @@ class DeliveryServiceTest {
             }
         };
 
-        DeliverySettlementPort settlementPort = (orderId, sId, rId, mode, item, fee, bps) -> settledOrderIds.add(orderId);
+        DeliverySettlementPort settlementPort = (orderId, rId, mode, fee, bps) -> settledOrderIds.add(orderId);
 
         deliveryService = new DeliveryService(
                 orderRepository,
@@ -94,12 +90,12 @@ class DeliveryServiceTest {
 
     @Test
     void fullEscrowDeliveryLifecycleCompletesWithGeofenceAndOtpAndSettles() {
-        OrderCreatedResponse created = deliveryService.createOrder(buyerId, new CreateDeliveryOrderRequest(
-                campusId, sellerId, null, null,
+        OrderCreatedResponse created = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
                 "Engineering Block B", "Moremi Hall Gate",
                 6.5179, 3.3967, 6.5194, 3.3988,
-                "Ada", "+2348012345678", "Textbooks",
-                PaymentMode.ESCROW, 500_000L
+                "Ada (Friend)", "+2348012345678", "Hostel keys & notes",
+                PaymentMode.ESCROW
         ));
 
         UUID orderId = created.order().id();
@@ -140,28 +136,19 @@ class DeliveryServiceTest {
 
     @Test
     void payOnDeliveryStartsSearchingImmediatelyAndLocksOtpAfterFiveWrongAttempts() {
-        // Rejects itemAmountMinor > 0 on PAY_ON_DELIVERY
-        assertThatThrownBy(() -> deliveryService.createOrder(buyerId, new CreateDeliveryOrderRequest(
-                campusId, null, null, null,
+        OrderCreatedResponse created = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
                 "Main Gate", "Hostel C",
                 6.5179, 3.3967, 6.5180, 3.3968,
-                "Tunde", "+2348099", "Food pack",
-                PaymentMode.PAY_ON_DELIVERY, 200_000L
-        ))).isInstanceOf(IllegalArgumentException.class);
-
-        OrderCreatedResponse created = deliveryService.createOrder(buyerId, new CreateDeliveryOrderRequest(
-                campusId, null, null, null,
-                "Main Gate", "Hostel C",
-                6.5179, 3.3967, 6.5180, 3.3968,
-                "Tunde", "+2348099", "Food pack",
-                PaymentMode.PAY_ON_DELIVERY, 0L
+                "Tunde (Friend)", "+2348099", "Lunch pack",
+                PaymentMode.PAY_ON_DELIVERY
         ));
 
         UUID orderId = created.order().id();
         assertThat(created.order().status()).isEqualTo(OrderStatus.SEARCHING_RUNNER);
 
         // Self-dealing blocked
-        assertThatThrownBy(() -> deliveryService.acceptOrder(orderId, buyerId))
+        assertThatThrownBy(() -> deliveryService.acceptOrder(orderId, senderId))
                 .isInstanceOf(DomainException.class);
 
         deliveryService.acceptOrder(orderId, runnerId);

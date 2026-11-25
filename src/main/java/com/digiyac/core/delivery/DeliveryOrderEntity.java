@@ -33,9 +33,6 @@ class DeliveryOrderEntity {
     @Column(name = "requester_id", nullable = false)
     private UUID requesterId;
 
-    @Column(name = "seller_id")
-    private UUID sellerId;
-
     @Column(name = "runner_id")
     private UUID runnerId;
 
@@ -78,9 +75,6 @@ class DeliveryOrderEntity {
 
     @Column(name = "currency", nullable = false, length = 3)
     private String currency;
-
-    @Column(name = "item_amount_minor", nullable = false)
-    private long itemAmountMinor;
 
     @Column(name = "delivery_fee_minor", nullable = false)
     private long deliveryFeeMinor;
@@ -139,7 +133,6 @@ class DeliveryOrderEntity {
             String trackingCode,
             UUID universityId,
             UUID requesterId,
-            UUID sellerId,
             UUID pickupLandmarkId,
             UUID dropoffLandmarkId,
             String pickupLabel,
@@ -153,7 +146,6 @@ class DeliveryOrderEntity {
             String packageDescription,
             PaymentMode paymentMode,
             String currency,
-            long itemAmountMinor,
             long deliveryFeeMinor,
             int commissionBps,
             String pickupCodeHash,
@@ -163,7 +155,6 @@ class DeliveryOrderEntity {
         this.trackingCode = trackingCode;
         this.universityId = universityId;
         this.requesterId = requesterId;
-        this.sellerId = sellerId;
         this.pickupLandmarkId = pickupLandmarkId;
         this.dropoffLandmarkId = dropoffLandmarkId;
         this.pickupLabel = pickupLabel;
@@ -177,7 +168,6 @@ class DeliveryOrderEntity {
         this.packageDescription = packageDescription;
         this.paymentMode = paymentMode;
         this.currency = currency;
-        this.itemAmountMinor = itemAmountMinor;
         this.deliveryFeeMinor = deliveryFeeMinor;
         this.commissionBps = commissionBps;
         this.status = paymentMode == PaymentMode.ESCROW ? OrderStatus.AWAITING_PAYMENT : OrderStatus.SEARCHING_RUNNER;
@@ -282,7 +272,6 @@ class DeliveryOrderEntity {
     String getTrackingCode() { return trackingCode; }
     UUID getUniversityId() { return universityId; }
     UUID getRequesterId() { return requesterId; }
-    UUID getSellerId() { return sellerId; }
     UUID getRunnerId() { return runnerId; }
     String getPickupLabel() { return pickupLabel; }
     String getDropoffLabel() { return dropoffLabel; }
@@ -295,7 +284,6 @@ class DeliveryOrderEntity {
     String getPackageDescription() { return packageDescription; }
     PaymentMode getPaymentMode() { return paymentMode; }
     String getCurrency() { return currency; }
-    long getItemAmountMinor() { return itemAmountMinor; }
     long getDeliveryFeeMinor() { return deliveryFeeMinor; }
     int getCommissionBps() { return commissionBps; }
     OrderStatus getStatus() { return status; }

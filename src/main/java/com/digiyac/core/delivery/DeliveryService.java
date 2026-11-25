@@ -52,16 +52,6 @@ public class DeliveryService {
         GeoDistance.validateCoordinates(request.pickupLat(), request.pickupLng());
         GeoDistance.validateCoordinates(request.dropoffLat(), request.dropoffLng());
 
-        if (request.paymentMode() == PaymentMode.PAY_ON_DELIVERY && request.itemAmountMinor() > 0) {
-            throw new IllegalArgumentException("Item value protection requires ESCROW payment mode");
-        }
-        if (request.paymentMode() == PaymentMode.ESCROW && request.itemAmountMinor() > 0 && request.sellerId() == null) {
-            throw new IllegalArgumentException("sellerId is required when escrowing item payment");
-        }
-        if (request.sellerId() != null) {
-            identityFacade.requireActiveUser(request.sellerId());
-        }
-
         FeeQuote quote = pricingPort.quote(
                 request.universityId(),
                 request.pickupLat(),
@@ -78,7 +68,6 @@ public class DeliveryService {
                 trackingCode,
                 request.universityId(),
                 requesterId,
-                request.sellerId(),
                 request.pickupLandmarkId(),
                 request.dropoffLandmarkId(),
                 request.pickupLabel().trim(),
@@ -92,7 +81,6 @@ public class DeliveryService {
                 request.packageDescription().trim(),
                 request.paymentMode(),
                 quote.deliveryFee().currency(),
-                request.itemAmountMinor(),
                 quote.deliveryFee().amountMinor(),
                 quote.commissionBps(),
                 passwordEncoder.encode(pickupCode),
@@ -121,8 +109,8 @@ public class DeliveryService {
         DeliveryOrderEntity order = requireOrder(orderId);
         identityFacade.verifyEligibleRunner(runnerId, order.getUniversityId());
 
-        if (runnerId.equals(order.getRequesterId()) || runnerId.equals(order.getSellerId())) {
-            throw DomainException.forbidden("Runner cannot accept their own delivery order");
+        if (runnerId.equals(order.getRequesterId())) {
+            throw DomainException.forbidden("Courier cannot accept their own delivery order");
         }
 
         order.assignRunner(runnerId);
@@ -176,10 +164,8 @@ public class DeliveryService {
 
         settlementPort.settleCompletedOrder(
                 saved.getId(),
-                saved.getSellerId(),
                 runnerId,
                 saved.getPaymentMode(),
-                Money.ofMinor(saved.getItemAmountMinor(), saved.getCurrency()),
                 Money.ofMinor(saved.getDeliveryFeeMinor(), saved.getCurrency()),
                 saved.getCommissionBps()
         );
@@ -249,14 +235,13 @@ public class DeliveryService {
     private DeliveryOrderEntity requireAssignedRunnerOrder(UUID orderId, UUID runnerId) {
         DeliveryOrderEntity order = requireOrder(orderId);
         if (!runnerId.equals(order.getRunnerId())) {
-            throw DomainException.forbidden("Only the assigned runner can perform this action");
+            throw DomainException.forbidden("Only the assigned courier can perform this action");
         }
         return order;
     }
 
     private static void ensureParticipantOrAdmin(DeliveryOrderEntity order, AuthenticatedUser actor) {
         boolean isParticipant = actor.userId().equals(order.getRequesterId())
-                || actor.userId().equals(order.getSellerId())
                 || actor.userId().equals(order.getRunnerId());
         boolean isAdmin = actor.role() == UserRole.ADMIN || actor.role() == UserRole.SUPER_ADMIN;
         if (!isParticipant && !isAdmin) {

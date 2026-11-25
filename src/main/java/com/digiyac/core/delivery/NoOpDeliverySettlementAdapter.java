@@ -13,10 +13,8 @@ class NoOpDeliverySettlementAdapter implements DeliverySettlementPort {
     @Override
     public void settleCompletedOrder(
             UUID orderId,
-            UUID sellerId,
             UUID runnerId,
             PaymentMode paymentMode,
-            Money itemAmount,
             Money deliveryFee,
             int commissionBps
     ) {
