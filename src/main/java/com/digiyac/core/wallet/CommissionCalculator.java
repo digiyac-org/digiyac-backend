@@ -5,7 +5,7 @@ import com.digiyac.core.common.Money;
 /**
  * Pure domain calculator for DIGIYAC's dual-mode settlement engine:
  * 1) Mode A (Escrow): Item price goes to Seller, (Delivery Fee - Commission) goes to Runner, Commission to Platform.
- * 2) Mode B (Bolt Pay-on-Delivery): Runner keeps cash in hand; Runner wallet is debited (-Commission).
+ * 2) Mode B (Pay-on-Delivery): Courier keeps cash in hand; Courier wallet is debited (-Commission).
  */
 public final class CommissionCalculator {
 

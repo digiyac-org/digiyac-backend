@@ -3,7 +3,7 @@ package com.digiyac.core.wallet;
 import com.digiyac.core.common.Money;
 
 /**
- * Immutable settlement result for both Escrow and Bolt Pay-on-Delivery orders.
+ * Immutable settlement result for both Escrow and Pay-on-Delivery orders.
  *
  * @param sellerCredit            Amount credited to seller's wallet (0 for delivery-only / cash-on-delivery)
  * @param platformCommission      Platform revenue earned on the delivery fee
