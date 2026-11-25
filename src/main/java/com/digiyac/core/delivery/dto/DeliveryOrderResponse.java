@@ -1,0 +1,58 @@
+package com.digiyac.core.delivery.dto;
+
+import com.digiyac.core.delivery.OrderStatus;
+import com.digiyac.core.delivery.PaymentMode;
+import com.digiyac.core.delivery.entity.DeliveryOrderEntity;
+
+import java.time.Instant;
+import java.util.UUID;
+
+public record DeliveryOrderResponse(
+        UUID id,
+        String trackingCode,
+        UUID universityId,
+        UUID requesterId,
+        UUID runnerId,
+        String pickupLabel,
+        String dropoffLabel,
+        double pickupLat,
+        double pickupLng,
+        double dropoffLat,
+        double dropoffLng,
+        String receiverName,
+        String packageDescription,
+        PaymentMode paymentMode,
+        String currency,
+        long deliveryFeeMinor,
+        OrderStatus status,
+        String pickupPhotoUrl,
+        Instant arrivedDropoffAt,
+        Instant deliveredAt,
+        Instant createdAt
+) {
+    public static DeliveryOrderResponse from(DeliveryOrderEntity e) {
+        return new DeliveryOrderResponse(
+                e.getId(),
+                e.getTrackingCode(),
+                e.getUniversityId(),
+                e.getRequesterId(),
+                e.getRunnerId(),
+                e.getPickupLabel(),
+                e.getDropoffLabel(),
+                e.getPickupLat(),
+                e.getPickupLng(),
+                e.getDropoffLat(),
+                e.getDropoffLng(),
+                e.getReceiverName(),
+                e.getPackageDescription(),
+                e.getPaymentMode(),
+                e.getCurrency(),
+                e.getDeliveryFeeMinor(),
+                e.getStatus(),
+                e.getPickupPhotoUrl(),
+                e.getArrivedDropoffAt(),
+                e.getDeliveredAt(),
+                e.getCreatedAt()
+        );
+    }
+}
