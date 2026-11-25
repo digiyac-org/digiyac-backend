@@ -1,4 +1,4 @@
-# Contributing to `digiyac-core`
+# Contributing to `digiyac-backend`
 
 - Branch off `develop` (`feat/<module>-<slug>` or `fix/<module>-<slug>`).
 - Never push directly to `main` or `develop`.
