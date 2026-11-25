@@ -41,7 +41,7 @@ CREATE TABLE users (
     email           VARCHAR(160) UNIQUE,
     password_hash   VARCHAR(255),
     role            VARCHAR(32)  NOT NULL DEFAULT 'STUDENT',
-    account_tier    VARCHAR(32)  NOT NULL DEFAULT 'LIGHT', -- LIGHT | STANDARD | VERIFIED_SELLER
+    account_tier    VARCHAR(32)  NOT NULL DEFAULT 'LIGHT', -- LIGHT | STANDARD
     is_suspended    BOOLEAN      NOT NULL DEFAULT FALSE,
     created_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );

@@ -1,19 +1,19 @@
 # DIGIYAC Backend (`digiyac-backend`)
 
-The core Java service powering **DIGIYAC** — a campus peer-to-peer delivery, escrow settlement, and real-time courier dispatch platform built for university ecosystems.
+The core Java service powering **DIGIYAC** — a peer-to-peer campus package delivery and student courier dispatch platform built for university ecosystems.
 
-Students buy and sell across existing social and messaging channels; DIGIYAC provides the **trusted payment custody (escrow)**, **verified campus courier network**, **geofenced last-mile fulfillment**, and **automated commission accounting** in a single ACID-compliant backend.
+Whether a student is sending keys, lecture notes, food, or a parcel to a friend in another hostel or faculty, DIGIYAC provides **verified campus couriers**, **geofenced last-mile fulfillment**, **delivery-fee escrow protection**, and **automated commission accounting** in a single ACID-compliant backend.
 
 ---
 
 ## Key Capabilities
 
 - **4-Tier Identity & Vetted Courier Onboarding:**
-  - Zero-friction guest checkout links (`LIGHT` tier) with seamless upgrade to full student accounts (`STANDARD`).
+  - Zero-friction recipient/sender guest links (`LIGHT` tier) with seamless upgrade to full student accounts (`STANDARD`).
   - Multi-factor campus courier KYC (`PENDING_APPROVAL` → `APPROVED`) with ban-proof uniqueness on `(university_id, matric_number)` and hashed bank payout identifiers.
-- **Dual-Mode Financial & Settlement Engine:**
-  - **Escrow Protected (`ESCROW`):** Item value + delivery fee are held in `SYSTEM_ESCROW_LIABILITY` and atomically split among the seller, courier, and platform revenue upon 4-digit OTP confirmation.
-  - **Pay-on-Delivery (`PAY_ON_DELIVERY`):** Couriers collect delivery fees directly at drop-off; the double-entry ledger immediately debits the platform commission from the courier's in-app wallet, with automatic prepaid offset and configurable commission credit limits.
+- **Dual-Mode Delivery Fee Settlement Engine:**
+  - **Escrow Protected (`ESCROW`):** The prepaid delivery fee is held in `SYSTEM_ESCROW_LIABILITY` until the recipient provides their 4-digit OTP, then atomically split between the courier (`deliveryFee - commission`) and platform revenue (`commission`).
+  - **Pay-on-Delivery (`PAY_ON_DELIVERY`):** Couriers collect the delivery fee directly at drop-off; the double-entry ledger immediately debits the platform commission from the courier's in-app wallet, with automatic prepaid offset and configurable commission credit limits.
   - All monetary values are stored in integer minor currency units (`BIGINT`) and calculated using exact basis-point arithmetic (`BigDecimal` + `RoundingMode.HALF_UP`).
 - **Geofenced Campus Fulfillment:**
   - PostGIS (`GEOGRAPHY(Point, 4326)`) spatial indexing for campus landmarks, 50-meter arrival geofence verification, mandatory pickup photo proof, and brute-force-protected 4-digit delivery OTPs.
