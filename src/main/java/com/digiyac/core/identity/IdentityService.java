@@ -1,0 +1,221 @@
+package com.digiyac.core.identity;
+
+import com.digiyac.core.common.DomainException;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
+import java.util.Locale;
+import java.util.Optional;
+import java.util.UUID;
+
+@Service
+@Transactional(readOnly = true)
+public class IdentityService implements IdentityFacade {
+
+    private final UserRepository userRepository;
+    private final RunnerProfileRepository runnerProfileRepository;
+    private final PasswordEncoder passwordEncoder;
+    private final JwtTokenService jwtTokenService;
+
+    public IdentityService(
+            UserRepository userRepository,
+            RunnerProfileRepository runnerProfileRepository,
+            PasswordEncoder passwordEncoder,
+            JwtTokenService jwtTokenService
+    ) {
+        this.userRepository = userRepository;
+        this.runnerProfileRepository = runnerProfileRepository;
+        this.passwordEncoder = passwordEncoder;
+        this.jwtTokenService = jwtTokenService;
+    }
+
+    @Transactional
+    public AuthTokenResponse registerStudent(RegisterStudentRequest request) {
+        String phone = normalizePhone(request.phone());
+        String email = normalizeEmail(request.email());
+        String passwordHash = passwordEncoder.encode(request.password());
+
+        Optional<UserEntity> existingByPhone = userRepository.findByPhone(phone);
+        if (existingByPhone.isPresent()) {
+            UserEntity existing = existingByPhone.get();
+            if (existing.isSuspended()) {
+                throw DomainException.forbidden("Account is suspended");
+            }
+            if (existing.getAccountTier() != AccountTier.LIGHT || existing.getPasswordHash() != null) {
+                throw DomainException.conflict("Phone number is already registered");
+            }
+            if (userRepository.existsByEmailIgnoreCase(email)) {
+                throw DomainException.conflict("Email is already registered");
+            }
+            existing.upgradeToStandard(request.universityId(), request.fullName().trim(), email, passwordHash);
+            UserEntity saved = userRepository.save(existing);
+            return buildAuthResponse(saved);
+        }
+
+        if (userRepository.existsByEmailIgnoreCase(email)) {
+            throw DomainException.conflict("Email is already registered");
+        }
+
+        UserEntity created = new UserEntity(
+                request.universityId(),
+                request.fullName().trim(),
+                phone,
+                email,
+                passwordHash,
+                UserRole.STUDENT,
+                AccountTier.STANDARD
+        );
+        UserEntity saved = userRepository.save(created);
+        return buildAuthResponse(saved);
+    }
+
+    public AuthTokenResponse login(LoginRequest request) {
+        String raw = request.identifier().trim();
+        Optional<UserEntity> userOpt = raw.contains("@")
+                ? userRepository.findByEmailIgnoreCase(normalizeEmail(raw))
+                : userRepository.findByPhone(normalizePhone(raw));
+
+        UserEntity user = userOpt.orElseThrow(() -> DomainException.unauthorized("Invalid credentials"));
+        if (user.isSuspended()) {
+            throw DomainException.forbidden("Account is suspended");
+        }
+        if (user.getPasswordHash() == null || !passwordEncoder.matches(request.password(), user.getPasswordHash())) {
+            throw DomainException.unauthorized("Invalid credentials");
+        }
+        return buildAuthResponse(user);
+    }
+
+    @Transactional
+    public AuthTokenResponse guestCheckoutAuth(GuestCheckoutRequest request) {
+        String phone = normalizePhone(request.phone());
+        Optional<UserEntity> existingOpt = userRepository.findByPhone(phone);
+
+        if (existingOpt.isPresent()) {
+            UserEntity existing = existingOpt.get();
+            if (existing.isSuspended()) {
+                throw DomainException.forbidden("Account is suspended");
+            }
+            if (existing.getAccountTier() != AccountTier.LIGHT) {
+                throw DomainException.conflict("Account already registered; please log in with your password");
+            }
+            return buildAuthResponse(existing);
+        }
+
+        UserEntity guest = new UserEntity(
+                request.universityId(),
+                request.fullName().trim(),
+                phone,
+                null,
+                null,
+                UserRole.STUDENT,
+                AccountTier.LIGHT
+        );
+        UserEntity saved = userRepository.save(guest);
+        return buildAuthResponse(saved);
+    }
+
+    @Transactional
+    public RunnerKycResponse submitRunnerKyc(UUID userId, SubmitRunnerKycRequest request) {
+        UserEntity user = userRepository.findById(userId)
+                .orElseThrow(() -> DomainException.notFound("User not found"));
+        if (user.isSuspended()) {
+            throw DomainException.forbidden("Suspended users cannot apply as runners");
+        }
+        if (user.getAccountTier() == AccountTier.LIGHT) {
+            throw DomainException.forbidden("Complete standard student registration before applying as a runner");
+        }
+        if (runnerProfileRepository.existsById(userId)) {
+            throw DomainException.conflict("Runner KYC profile already submitted");
+        }
+
+        String matric = request.matricNumber().trim().toUpperCase(Locale.ROOT);
+        if (runnerProfileRepository.existsByUniversityIdAndMatricNumberIgnoreCase(request.universityId(), matric)) {
+            throw DomainException.conflict("Matric number is already registered on this campus");
+        }
+
+        String bankHash = sha256Hex(request.bankCode().trim() + ":" + request.accountNumber().trim());
+        if (runnerProfileRepository.existsByBankAccountHash(bankHash)) {
+            throw DomainException.conflict("Bank account is already linked to another runner profile");
+        }
+
+        RunnerProfileEntity profile = new RunnerProfileEntity(
+                userId,
+                request.universityId(),
+                matric,
+                bankHash,
+                request.idDocumentUrl().trim(),
+                request.liveSelfieUrl().trim(),
+                normalizePhone(request.guarantorPhone()),
+                request.transportMode()
+        );
+        return RunnerKycResponse.from(runnerProfileRepository.save(profile));
+    }
+
+    public RunnerKycResponse getMyRunnerKyc(UUID userId) {
+        RunnerProfileEntity profile = runnerProfileRepository.findById(userId)
+                .orElseThrow(() -> DomainException.notFound("Runner KYC profile not found"));
+        return RunnerKycResponse.from(profile);
+    }
+
+    @Override
+    public UserSummary requireActiveUser(UUID userId) {
+        UserEntity user = userRepository.findById(userId)
+                .orElseThrow(() -> DomainException.notFound("User not found"));
+        if (user.isSuspended()) {
+            throw DomainException.forbidden("User account is suspended");
+        }
+        return user.toSummary();
+    }
+
+    @Override
+    public RunnerEligibility verifyEligibleRunner(UUID runnerId, UUID universityId) {
+        UserEntity user = userRepository.findById(runnerId)
+                .orElseThrow(() -> DomainException.notFound("Runner user not found"));
+        if (user.isSuspended()) {
+            throw DomainException.forbidden("Runner account is suspended");
+        }
+
+        RunnerProfileEntity profile = runnerProfileRepository.findById(runnerId)
+                .orElseThrow(() -> DomainException.forbidden("Runner KYC profile is required"));
+        if (profile.getKycStatus() != RunnerKycStatus.APPROVED) {
+            throw DomainException.forbidden("Runner KYC is not approved");
+        }
+        if (!profile.getUniversityId().equals(universityId)) {
+            throw DomainException.forbidden("Runner is not registered for this campus");
+        }
+
+        return new RunnerEligibility(
+                profile.getUserId(),
+                profile.getUniversityId(),
+                profile.getTrustTier(),
+                profile.getTransportMode()
+        );
+    }
+
+    private AuthTokenResponse buildAuthResponse(UserEntity user) {
+        String token = jwtTokenService.issueToken(user.toAuthenticatedUser());
+        return new AuthTokenResponse(token, jwtTokenService.getAccessTtlSeconds(), user.toSummary());
+    }
+
+    static String normalizePhone(String phone) {
+        return phone.trim().replaceAll("\\s+", "");
+    }
+
+    static String normalizeEmail(String email) {
+        return email.trim().toLowerCase(Locale.ROOT);
+    }
+
+    static String sha256Hex(String value) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 unavailable", ex);
+        }
+    }
+}
