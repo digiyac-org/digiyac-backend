@@ -1,0 +1,160 @@
+package com.digiyac.core.identity;
+
+import com.digiyac.core.common.DomainException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
+
+import java.lang.reflect.Proxy;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class IdentityServiceTest {
+
+    private Map<UUID, UserEntity> users;
+    private Map<UUID, RunnerProfileEntity> runners;
+    private IdentityService identityService;
+
+    @BeforeEach
+    void setUp() {
+        users = new HashMap<>();
+        runners = new HashMap<>();
+
+        UserRepository userRepository = (UserRepository) Proxy.newProxyInstance(
+                UserRepository.class.getClassLoader(),
+                new Class<?>[]{UserRepository.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "save" -> {
+                        UserEntity u = (UserEntity) args[0];
+                        if (u.getId() == null) u.setIdForTest(UUID.randomUUID());
+                        users.put(u.getId(), u);
+                        yield u;
+                    }
+                    case "findById" -> Optional.ofNullable(users.get((UUID) args[0]));
+                    case "findByPhone" -> users.values().stream()
+                            .filter(u -> u.getPhone().equals(args[0]))
+                            .findFirst();
+                    case "findByEmailIgnoreCase" -> users.values().stream()
+                            .filter(u -> u.getEmail() != null && u.getEmail().equalsIgnoreCase((String) args[0]))
+                            .findFirst();
+                    case "existsByEmailIgnoreCase" -> users.values().stream()
+                            .anyMatch(u -> u.getEmail() != null && u.getEmail().equalsIgnoreCase((String) args[0]));
+                    default -> throw new UnsupportedOperationException(method.getName());
+                }
+        );
+
+        RunnerProfileRepository runnerRepo = (RunnerProfileRepository) Proxy.newProxyInstance(
+                RunnerProfileRepository.class.getClassLoader(),
+                new Class<?>[]{RunnerProfileRepository.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "save" -> {
+                        RunnerProfileEntity r = (RunnerProfileEntity) args[0];
+                        runners.put(r.getUserId(), r);
+                        yield r;
+                    }
+                    case "findById" -> Optional.ofNullable(runners.get((UUID) args[0]));
+                    case "existsById" -> runners.containsKey((UUID) args[0]);
+                    case "existsByUniversityIdAndMatricNumberIgnoreCase" -> runners.values().stream()
+                            .anyMatch(r -> r.getUniversityId().equals(args[0])
+                                    && r.getMatricNumber().equalsIgnoreCase((String) args[1]));
+                    case "existsByBankAccountHash" -> runners.values().stream()
+                            .anyMatch(r -> r.getBankAccountHash().equals(args[0]));
+                    default -> throw new UnsupportedOperationException(method.getName());
+                }
+        );
+
+        PasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
+        JwtTokenService jwtTokenService = new JwtTokenService(
+                "super-secret-test-signing-key-32-bytes-minimum",
+                3600,
+                new ObjectMapper(),
+                Clock.fixed(Instant.parse("2026-11-25T03:00:00Z"), ZoneOffset.UTC)
+        );
+        identityService = new IdentityService(userRepository, runnerRepo, passwordEncoder, jwtTokenService);
+    }
+
+    @Test
+    void registerStudentUpgradesExistingLightGuestAccount() {
+        UUID campusId = UUID.randomUUID();
+        AuthTokenResponse guestSession = identityService.guestCheckoutAuth(
+                new GuestCheckoutRequest("Guest Buyer", "+2348011112222", campusId));
+        assertThat(guestSession.user().accountTier()).isEqualTo(AccountTier.LIGHT);
+
+        AuthTokenResponse upgraded = identityService.registerStudent(
+                new RegisterStudentRequest("Ada Lovelace", "+234 801 111 2222", "Ada@Uni.edu", "Password123!", campusId));
+
+        assertThat(upgraded.user().id()).isEqualTo(guestSession.user().id());
+        assertThat(upgraded.user().accountTier()).isEqualTo(AccountTier.STANDARD);
+        assertThat(upgraded.user().email()).isEqualTo("ada@uni.edu");
+        assertThat(upgraded.accessToken()).isNotBlank();
+
+        AuthTokenResponse loggedIn = identityService.login(new LoginRequest("ada@uni.edu", "Password123!"));
+        assertThat(loggedIn.user().id()).isEqualTo(upgraded.user().id());
+    }
+
+    @Test
+    void guestCheckoutBlocksHijackOfRegisteredStandardAccount() {
+        UUID campusId = UUID.randomUUID();
+        identityService.registerStudent(
+                new RegisterStudentRequest("Ada", "+2348011112222", "ada@uni.edu", "Password123!", campusId));
+
+        assertThatThrownBy(() -> identityService.guestCheckoutAuth(new GuestCheckoutRequest("Attacker", "+2348011112222", campusId)))
+                .isInstanceOf(DomainException.class)
+                .hasMessageContaining("already registered");
+    }
+
+    @Test
+    void submitRunnerKycBlocksDuplicateMatricOrBankHash() {
+        UUID campusId = UUID.randomUUID();
+        AuthTokenResponse r1 = identityService.registerStudent(
+                new RegisterStudentRequest("Tunde", "+2348022223333", "t@uni.edu", "Password123!", campusId));
+        AuthTokenResponse r2 = identityService.registerStudent(
+                new RegisterStudentRequest("Chidi", "+2348044445555", "c@uni.edu", "Password123!", campusId));
+
+        identityService.submitRunnerKyc(r1.user().id(), new SubmitRunnerKycRequest(
+                campusId, "eng/2023/001", "058", "0123456789", "https://id1", "https://selfie1", "+2348099998888", TransportMode.BICYCLE));
+
+        assertThatThrownBy(() -> identityService.submitRunnerKyc(r2.user().id(), new SubmitRunnerKycRequest(
+                campusId, "ENG/2023/001", "058", "9999999999", "https://id2", "https://selfie2", "+2348077776666", TransportMode.FOOT)))
+                .isInstanceOf(DomainException.class)
+                .hasMessageContaining("Matric number");
+
+        assertThatThrownBy(() -> identityService.submitRunnerKyc(r2.user().id(), new SubmitRunnerKycRequest(
+                campusId, "ENG/2023/099", "058", "0123456789", "https://id2", "https://selfie2", "+2348077776666", TransportMode.FOOT)))
+                .isInstanceOf(DomainException.class)
+                .hasMessageContaining("Bank account");
+    }
+
+    @Test
+    void verifyEligibleRunnerRequiresApprovedKycAndMatchingCampus() {
+        UUID campusId = UUID.randomUUID();
+        AuthTokenResponse r1 = identityService.registerStudent(
+                new RegisterStudentRequest("Runner", "+2348033334444", "r@uni.edu", "Password123!", campusId));
+        identityService.submitRunnerKyc(r1.user().id(), new SubmitRunnerKycRequest(
+                campusId, "SCI/22/09", "058", "1112223334", "https://id", "https://selfie", "+234800", TransportMode.FOOT));
+
+        assertThatThrownBy(() -> identityService.verifyEligibleRunner(r1.user().id(), campusId))
+                .isInstanceOf(DomainException.class)
+                .hasMessageContaining("not approved");
+
+        runners.get(r1.user().id()).setKycStatusForTest(RunnerKycStatus.APPROVED);
+
+        RunnerEligibility eligibility = identityService.verifyEligibleRunner(r1.user().id(), campusId);
+        assertThat(eligibility.runnerId()).isEqualTo(r1.user().id());
+        assertThat(eligibility.transportMode()).isEqualTo(TransportMode.FOOT);
+
+        assertThatThrownBy(() -> identityService.verifyEligibleRunner(r1.user().id(), UUID.randomUUID()))
+                .isInstanceOf(DomainException.class)
+                .hasMessageContaining("campus");
+    }
+}
