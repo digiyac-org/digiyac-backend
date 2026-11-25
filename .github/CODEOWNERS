@@ -1,2 +1,8 @@
-# Private Core Repo — All changes require Tech Lead / Core Team review
-* @digiyac-org/leads
+# Tech Lead owns the core backend and enforces review on wallet, payments, and migrations.
+* @Ortinate
+
+/src/main/java/com/digiyac/core/wallet/ @Ortinate
+/src/main/java/com/digiyac/core/payment/ @Ortinate
+/src/main/resources/db/migration/ @Ortinate
+/infra/ @Ortinate
+/.github/ @Ortinate
