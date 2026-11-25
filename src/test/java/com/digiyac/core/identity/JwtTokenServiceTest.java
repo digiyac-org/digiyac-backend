@@ -1,6 +1,7 @@
 package com.digiyac.core.identity;
 
 import com.digiyac.core.common.DomainException;
+import com.digiyac.core.identity.security.JwtTokenService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 

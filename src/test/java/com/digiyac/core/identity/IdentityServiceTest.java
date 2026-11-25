@@ -1,6 +1,17 @@
 package com.digiyac.core.identity;
 
 import com.digiyac.core.common.DomainException;
+import com.digiyac.core.identity.dto.AuthTokenResponse;
+import com.digiyac.core.identity.dto.GuestCheckoutRequest;
+import com.digiyac.core.identity.dto.LoginRequest;
+import com.digiyac.core.identity.dto.RegisterStudentRequest;
+import com.digiyac.core.identity.dto.SubmitRunnerKycRequest;
+import com.digiyac.core.identity.entity.RunnerProfileEntity;
+import com.digiyac.core.identity.entity.UserEntity;
+import com.digiyac.core.identity.repository.RunnerProfileRepository;
+import com.digiyac.core.identity.repository.UserRepository;
+import com.digiyac.core.identity.security.JwtTokenService;
+import com.digiyac.core.identity.service.IdentityService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -87,7 +98,7 @@ class IdentityServiceTest {
     void registerStudentUpgradesExistingLightGuestAccount() {
         UUID campusId = UUID.randomUUID();
         AuthTokenResponse guestSession = identityService.guestCheckoutAuth(
-                new GuestCheckoutRequest("Guest Buyer", "+2348011112222", campusId));
+                new GuestCheckoutRequest("Guest Sender", "+2348011112222", campusId));
         assertThat(guestSession.user().accountTier()).isEqualTo(AccountTier.LIGHT);
 
         AuthTokenResponse upgraded = identityService.registerStudent(

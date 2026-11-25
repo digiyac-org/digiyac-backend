@@ -1,5 +1,6 @@
 package com.digiyac.core.delivery;
 
+import com.digiyac.core.delivery.service.GeoDistance;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;

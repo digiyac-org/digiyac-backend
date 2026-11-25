@@ -1,7 +1,7 @@
 package com.digiyac.core.config;
 
 import com.digiyac.core.common.ApiResponse;
-import com.digiyac.core.identity.JwtAuthenticationFilter;
+import com.digiyac.core.identity.security.JwtAuthenticationFilter;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.context.annotation.Bean;

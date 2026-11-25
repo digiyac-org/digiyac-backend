@@ -1,6 +1,17 @@
 package com.digiyac.core.delivery;
 
 import com.digiyac.core.common.DomainException;
+import com.digiyac.core.delivery.dto.CompleteDeliveryRequest;
+import com.digiyac.core.delivery.dto.ConfirmPickupRequest;
+import com.digiyac.core.delivery.dto.CreateDeliveryOrderRequest;
+import com.digiyac.core.delivery.dto.DeliveryOrderResponse;
+import com.digiyac.core.delivery.dto.GeoLocationRequest;
+import com.digiyac.core.delivery.dto.OrderCreatedResponse;
+import com.digiyac.core.delivery.entity.DeliveryOrderEntity;
+import com.digiyac.core.delivery.port.DeliverySettlementPort;
+import com.digiyac.core.delivery.repository.DeliveryOrderRepository;
+import com.digiyac.core.delivery.service.DefaultDeliveryPricingAdapter;
+import com.digiyac.core.delivery.service.DeliveryService;
 import com.digiyac.core.identity.AccountTier;
 import com.digiyac.core.identity.IdentityFacade;
 import com.digiyac.core.identity.RunnerEligibility;
@@ -111,12 +122,10 @@ class DeliveryServiceTest {
         DeliveryOrderResponse assigned = deliveryService.acceptOrder(orderId, runnerId);
         assertThat(assigned.status()).isEqualTo(OrderStatus.ASSIGNED);
 
-        // 285m away from pickup -> rejected by 50m geofence
         assertThatThrownBy(() -> deliveryService.arriveAtPickup(orderId, runnerId, new GeoLocationRequest(6.5194, 3.3988)))
                 .isInstanceOf(DomainException.class)
                 .hasMessageContaining("50m");
 
-        // Within 50m of pickup -> accepted
         DeliveryOrderResponse arrivedPickup = deliveryService.arriveAtPickup(orderId, runnerId, new GeoLocationRequest(6.51795, 3.39675));
         assertThat(arrivedPickup.status()).isEqualTo(OrderStatus.ARRIVED_PICKUP);
 
@@ -147,7 +156,6 @@ class DeliveryServiceTest {
         UUID orderId = created.order().id();
         assertThat(created.order().status()).isEqualTo(OrderStatus.SEARCHING_RUNNER);
 
-        // Self-dealing blocked
         assertThatThrownBy(() -> deliveryService.acceptOrder(orderId, senderId))
                 .isInstanceOf(DomainException.class);
 
@@ -161,7 +169,6 @@ class DeliveryServiceTest {
                     .isInstanceOf(IllegalArgumentException.class);
         }
 
-        // 6th attempt locked even with valid OTP
         assertThatThrownBy(() -> deliveryService.completeDelivery(orderId, runnerId, new CompleteDeliveryRequest(created.deliveryOtp())))
                 .isInstanceOf(DomainException.class)
                 .hasMessageContaining("locked");
