@@ -11,7 +11,7 @@ com.digiyac.core
 ├── identity/    # 4-tier Sign-Up, JWT, Multi-Factor Courier KYC, Ban Fingerprints
 ├── campus/      # Universities, PostGIS Polygons, Landmarks, Surge & Fare Rules
 ├── geo/         # Redis GEO courier tracking, PostGIS radius search, 50m Geofence
-├── delivery/    # Order state machine, Shareable Checkout Links, Pickup Photo, OTPs
+├── delivery/    # Order state machine, Shareable Pin Links, Pickup Photo, OTPs
 ├── dispatch/    # Timed Dispatch Waves (20s window), Redis atomic accept lock
 ├── comms/       # In-order WebSocket Chat, WhatsApp/Telegram OTP hooks
 ├── wallet/      # Double-entry Ledger (Escrow, Pay-on-Delivery Commission, Platform Revenue)
@@ -22,8 +22,8 @@ com.digiyac.core
 ---
 
 ## 2. 4-Tier Sign-Up & Anti-Fraud Identity
-1. **10-Second Buyer Checkout:** Via seller checkout link (`digiyac.app/d/{code}`), creates a light account tied to phone + OTP claim.
-2. **Standard Student Account (< 30s):** Phone/Email + Password registration. Seller payouts require bank account name-match verification.
+1. **10-Second Guest Link:** Via shareable link (`digiyac.app/d/{code}`), creates a light account tied to phone + OTP claim so a friend/recipient can drop their pin or pay a delivery fee quickly.
+2. **Standard Student Account (< 30s):** Phone/Email + Password registration to send packages and track deliveries.
 3. **Vetted Campus Courier:** University + Matric No. + Student ID/Admission Letter + Live Camera Selfie + Bank Name-Match + Guarantor. Approved by Operations Admin.
    - **Ban Enforcement:** Unique constraints on `(university_id, matric_number)` and `bank_account_hash` prevent suspended couriers from re-registering with a new phone number.
 4. **Super Admin & Scoped Sub-Admins:** Bootstrapped via environment configuration + 2FA; zero public admin registration.
@@ -32,15 +32,14 @@ com.digiyac.core
 
 ## 3. Double-Entry Money Engine (Escrow + Pay-on-Delivery Commission Ledger)
 
-### Mode A: Prepaid / Escrow
-1. Buyer pays `itemAmount + deliveryFee` via Paystack/Flutterwave → credited to `SYSTEM_ESCROW_LIABILITY`.
-2. On 4-digit Delivery OTP confirmation, an atomic ledger entry splits funds:
-   - `itemAmount` → Seller `USER_AVAILABLE`
+### Mode A: Prepaid / Escrow Delivery Fee
+1. Sender (or Recipient) pays `deliveryFee` via Paystack/Flutterwave → credited to `SYSTEM_ESCROW_LIABILITY`.
+2. On 4-digit Delivery OTP confirmation, an atomic ledger entry splits the delivery fee:
    - `deliveryFee - platformCommission` → Courier `USER_AVAILABLE`
    - `platformCommission` → `SYSTEM_PLATFORM_REVENUE`
 
 ### Mode B: Pay-on-Delivery
-1. Buyer pays `deliveryFee` directly to the Courier at drop-off (cash or direct transfer).
+1. Sender or Recipient pays `deliveryFee` directly to the Courier at drop-off (cash or direct transfer).
 2. On 4-digit Delivery OTP confirmation:
    - Courier retains the collected cash in hand.
    - Courier `USER_AVAILABLE` is debited `-platformCommission`.

@@ -3,8 +3,8 @@ package com.digiyac.core.wallet;
 import com.digiyac.core.common.Money;
 
 /**
- * Pure domain calculator for DIGIYAC's dual-mode settlement engine:
- * 1) Mode A (Escrow): Item price goes to Seller, (Delivery Fee - Commission) goes to Runner, Commission to Platform.
+ * Pure domain calculator for DIGIYAC's dual-mode delivery fee settlement engine:
+ * 1) Mode A (Escrow): (Delivery Fee - Commission) goes to Courier, Commission goes to Platform.
  * 2) Mode B (Pay-on-Delivery): Courier keeps cash in hand; Courier wallet is debited (-Commission).
  */
 public final class CommissionCalculator {
@@ -13,7 +13,6 @@ public final class CommissionCalculator {
     }
 
     public static SettlementBreakdown calculateEscrowSettlement(
-            Money itemAmount,
             Money deliveryFee,
             int commissionBps,
             Money currentRunnerBalance,
@@ -25,7 +24,6 @@ public final class CommissionCalculator {
         boolean cashLocked = isCashLocked(newBalance, debtLimit);
 
         return new SettlementBreakdown(
-                itemAmount,
                 commission,
                 runnerEarnings,
                 newBalance,
@@ -45,7 +43,6 @@ public final class CommissionCalculator {
         boolean cashLocked = isCashLocked(newBalance, debtLimit);
 
         return new SettlementBreakdown(
-                Money.ofMinor(0, deliveryFee.currency()),
                 commission,
                 walletDebit,
                 newBalance,
