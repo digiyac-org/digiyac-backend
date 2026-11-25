@@ -1,0 +1,297 @@
+package com.digiyac.core.delivery;
+
+import com.digiyac.core.common.DomainException;
+import com.digiyac.core.common.Money;
+import com.digiyac.core.identity.AuthenticatedUser;
+import com.digiyac.core.identity.IdentityFacade;
+import com.digiyac.core.identity.UserRole;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.security.SecureRandom;
+import java.util.List;
+import java.util.Locale;
+import java.util.UUID;
+
+@Service
+@Transactional(readOnly = true)
+public class DeliveryService {
+
+    static final double ARRIVAL_GEOFENCE_METERS = 50.0;
+    private static final String TRACKING_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    private static final SecureRandom RANDOM = new SecureRandom();
+
+    private final DeliveryOrderRepository orderRepository;
+    private final IdentityFacade identityFacade;
+    private final DeliveryPricingPort pricingPort;
+    private final DeliverySettlementPort settlementPort;
+    private final PasswordEncoder passwordEncoder;
+    private final ApplicationEventPublisher eventPublisher;
+
+    public DeliveryService(
+            DeliveryOrderRepository orderRepository,
+            IdentityFacade identityFacade,
+            DeliveryPricingPort pricingPort,
+            DeliverySettlementPort settlementPort,
+            PasswordEncoder passwordEncoder,
+            ApplicationEventPublisher eventPublisher
+    ) {
+        this.orderRepository = orderRepository;
+        this.identityFacade = identityFacade;
+        this.pricingPort = pricingPort;
+        this.settlementPort = settlementPort;
+        this.passwordEncoder = passwordEncoder;
+        this.eventPublisher = eventPublisher;
+    }
+
+    @Transactional
+    public OrderCreatedResponse createOrder(UUID requesterId, CreateDeliveryOrderRequest request) {
+        identityFacade.requireActiveUser(requesterId);
+        GeoDistance.validateCoordinates(request.pickupLat(), request.pickupLng());
+        GeoDistance.validateCoordinates(request.dropoffLat(), request.dropoffLng());
+
+        if (request.paymentMode() == PaymentMode.PAY_ON_DELIVERY && request.itemAmountMinor() > 0) {
+            throw new IllegalArgumentException("Item value protection requires ESCROW payment mode");
+        }
+        if (request.paymentMode() == PaymentMode.ESCROW && request.itemAmountMinor() > 0 && request.sellerId() == null) {
+            throw new IllegalArgumentException("sellerId is required when escrowing item payment");
+        }
+        if (request.sellerId() != null) {
+            identityFacade.requireActiveUser(request.sellerId());
+        }
+
+        FeeQuote quote = pricingPort.quote(
+                request.universityId(),
+                request.pickupLat(),
+                request.pickupLng(),
+                request.dropoffLat(),
+                request.dropoffLng()
+        );
+
+        String trackingCode = generateTrackingCode();
+        String pickupCode = generateFourDigitPin();
+        String deliveryOtp = generateFourDigitPin();
+
+        DeliveryOrderEntity order = new DeliveryOrderEntity(
+                trackingCode,
+                request.universityId(),
+                requesterId,
+                request.sellerId(),
+                request.pickupLandmarkId(),
+                request.dropoffLandmarkId(),
+                request.pickupLabel().trim(),
+                request.dropoffLabel().trim(),
+                request.pickupLat(),
+                request.pickupLng(),
+                request.dropoffLat(),
+                request.dropoffLng(),
+                request.receiverName().trim(),
+                request.receiverPhone().trim().replaceAll("\\s+", ""),
+                request.packageDescription().trim(),
+                request.paymentMode(),
+                quote.deliveryFee().currency(),
+                request.itemAmountMinor(),
+                quote.deliveryFee().amountMinor(),
+                quote.commissionBps(),
+                passwordEncoder.encode(pickupCode),
+                passwordEncoder.encode(deliveryOtp)
+        );
+
+        DeliveryOrderEntity saved = orderRepository.save(order);
+        if (saved.getStatus() == OrderStatus.SEARCHING_RUNNER) {
+            publishReadyForDispatch(saved);
+        }
+
+        return new OrderCreatedResponse(DeliveryOrderResponse.from(saved), pickupCode, deliveryOtp);
+    }
+
+    @Transactional
+    public DeliveryOrderResponse confirmEscrowPayment(UUID orderId) {
+        DeliveryOrderEntity order = requireOrder(orderId);
+        order.confirmEscrowPayment();
+        DeliveryOrderEntity saved = orderRepository.save(order);
+        publishReadyForDispatch(saved);
+        return DeliveryOrderResponse.from(saved);
+    }
+
+    @Transactional
+    public DeliveryOrderResponse acceptOrder(UUID orderId, UUID runnerId) {
+        DeliveryOrderEntity order = requireOrder(orderId);
+        identityFacade.verifyEligibleRunner(runnerId, order.getUniversityId());
+
+        if (runnerId.equals(order.getRequesterId()) || runnerId.equals(order.getSellerId())) {
+            throw DomainException.forbidden("Runner cannot accept their own delivery order");
+        }
+
+        order.assignRunner(runnerId);
+        DeliveryOrderEntity saved = orderRepository.save(order);
+        eventPublisher.publishEvent(new OrderAssignedEvent(saved.getId(), saved.getTrackingCode(), runnerId));
+        return DeliveryOrderResponse.from(saved);
+    }
+
+    @Transactional
+    public DeliveryOrderResponse arriveAtPickup(UUID orderId, UUID runnerId, GeoLocationRequest location) {
+        DeliveryOrderEntity order = requireAssignedRunnerOrder(orderId, runnerId);
+        ensureWithinGeofence(location, order.getPickupLat(), order.getPickupLng(), "pickup landmark");
+        order.markArrivedAtPickup();
+        return DeliveryOrderResponse.from(orderRepository.save(order));
+    }
+
+    @Transactional
+    public DeliveryOrderResponse confirmPickup(UUID orderId, UUID runnerId, ConfirmPickupRequest request) {
+        DeliveryOrderEntity order = requireAssignedRunnerOrder(orderId, runnerId);
+        if (!passwordEncoder.matches(request.pickupCode(), order.getPickupCodeHash())) {
+            throw new IllegalArgumentException("Invalid pickup code");
+        }
+        order.markPickedUp(request.pickupPhotoUrl().trim());
+        return DeliveryOrderResponse.from(orderRepository.save(order));
+    }
+
+    @Transactional
+    public DeliveryOrderResponse arriveAtDropoff(UUID orderId, UUID runnerId, GeoLocationRequest location) {
+        DeliveryOrderEntity order = requireAssignedRunnerOrder(orderId, runnerId);
+        ensureWithinGeofence(location, order.getDropoffLat(), order.getDropoffLng(), "drop-off landmark");
+        order.markArrivedAtDropoff();
+        return DeliveryOrderResponse.from(orderRepository.save(order));
+    }
+
+    @Transactional(noRollbackFor = {IllegalArgumentException.class, DomainException.class})
+    public DeliveryOrderResponse completeDelivery(UUID orderId, UUID runnerId, CompleteDeliveryRequest request) {
+        DeliveryOrderEntity order = requireAssignedRunnerOrder(orderId, runnerId);
+        if (order.getStatus() != OrderStatus.IN_TRANSIT) {
+            throw DomainException.conflict("Order must be IN_TRANSIT to complete delivery");
+        }
+        order.ensureOtpAttemptsNotLocked();
+
+        if (!passwordEncoder.matches(request.deliveryOtp(), order.getDeliveryOtpHash())) {
+            order.recordFailedOtpAttempt();
+            orderRepository.save(order);
+            throw new IllegalArgumentException("Invalid delivery OTP");
+        }
+
+        order.markDelivered();
+        DeliveryOrderEntity saved = orderRepository.save(order);
+
+        settlementPort.settleCompletedOrder(
+                saved.getId(),
+                saved.getSellerId(),
+                runnerId,
+                saved.getPaymentMode(),
+                Money.ofMinor(saved.getItemAmountMinor(), saved.getCurrency()),
+                Money.ofMinor(saved.getDeliveryFeeMinor(), saved.getCurrency()),
+                saved.getCommissionBps()
+        );
+
+        eventPublisher.publishEvent(new OrderDeliveredEvent(
+                saved.getId(), saved.getTrackingCode(), runnerId, saved.getPaymentMode()));
+        return DeliveryOrderResponse.from(saved);
+    }
+
+    @Transactional
+    public DeliveryOrderResponse disputeOrder(UUID orderId, AuthenticatedUser actor, DisputeOrderRequest request) {
+        DeliveryOrderEntity order = requireOrder(orderId);
+        ensureParticipantOrAdmin(order, actor);
+        order.markDisputed(request.reason().trim());
+        DeliveryOrderEntity saved = orderRepository.save(order);
+        eventPublisher.publishEvent(new OrderDisputedEvent(
+                saved.getId(), saved.getTrackingCode(), actor.userId(), request.reason().trim()));
+        return DeliveryOrderResponse.from(saved);
+    }
+
+    @Transactional
+    public DeliveryOrderResponse cancelOrder(UUID orderId, AuthenticatedUser actor) {
+        DeliveryOrderEntity order = requireOrder(orderId);
+        boolean isRequester = actor.userId().equals(order.getRequesterId());
+        boolean isAdmin = actor.role() == UserRole.ADMIN || actor.role() == UserRole.SUPER_ADMIN;
+        if (!isRequester && !isAdmin) {
+            throw DomainException.forbidden("Only the requester or an admin can cancel this order");
+        }
+        order.cancel();
+        return DeliveryOrderResponse.from(orderRepository.save(order));
+    }
+
+    public DeliveryOrderResponse getOrder(UUID orderId, AuthenticatedUser actor) {
+        DeliveryOrderEntity order = requireOrder(orderId);
+        ensureParticipantOrAdmin(order, actor);
+        return DeliveryOrderResponse.from(order);
+    }
+
+    public PublicTrackingResponse trackByCode(String trackingCode) {
+        DeliveryOrderEntity order = orderRepository.findByTrackingCode(trackingCode.trim().toUpperCase(Locale.ROOT))
+                .orElseThrow(() -> DomainException.notFound("Tracking code not found"));
+        return PublicTrackingResponse.from(order);
+    }
+
+    public List<DeliveryOrderResponse> myOrders(UUID requesterId) {
+        return orderRepository.findByRequesterIdOrderByCreatedAtDesc(requesterId)
+                .stream()
+                .map(DeliveryOrderResponse::from)
+                .toList();
+    }
+
+    public List<DeliveryOrderResponse> myActiveRunnerOrders(UUID runnerId) {
+        return orderRepository.findByRunnerIdAndStatusInOrderByCreatedAtDesc(
+                        runnerId,
+                        List.of(OrderStatus.ASSIGNED, OrderStatus.ARRIVED_PICKUP, OrderStatus.IN_TRANSIT)
+                )
+                .stream()
+                .map(DeliveryOrderResponse::from)
+                .toList();
+    }
+
+    private DeliveryOrderEntity requireOrder(UUID orderId) {
+        return orderRepository.findById(orderId)
+                .orElseThrow(() -> DomainException.notFound("Delivery order not found"));
+    }
+
+    private DeliveryOrderEntity requireAssignedRunnerOrder(UUID orderId, UUID runnerId) {
+        DeliveryOrderEntity order = requireOrder(orderId);
+        if (!runnerId.equals(order.getRunnerId())) {
+            throw DomainException.forbidden("Only the assigned runner can perform this action");
+        }
+        return order;
+    }
+
+    private static void ensureParticipantOrAdmin(DeliveryOrderEntity order, AuthenticatedUser actor) {
+        boolean isParticipant = actor.userId().equals(order.getRequesterId())
+                || actor.userId().equals(order.getSellerId())
+                || actor.userId().equals(order.getRunnerId());
+        boolean isAdmin = actor.role() == UserRole.ADMIN || actor.role() == UserRole.SUPER_ADMIN;
+        if (!isParticipant && !isAdmin) {
+            throw DomainException.forbidden("You do not have access to this delivery order");
+        }
+    }
+
+    private static void ensureWithinGeofence(GeoLocationRequest current, double targetLat, double targetLng, String targetName) {
+        double distance = GeoDistance.distanceMeters(current.lat(), current.lng(), targetLat, targetLng);
+        if (distance > ARRIVAL_GEOFENCE_METERS) {
+            throw DomainException.forbidden(
+                    String.format("Must be within %.0fm of %s (currently %.0fm away)", ARRIVAL_GEOFENCE_METERS, targetName, distance));
+        }
+    }
+
+    private void publishReadyForDispatch(DeliveryOrderEntity order) {
+        eventPublisher.publishEvent(new OrderReadyForDispatchEvent(
+                order.getId(),
+                order.getUniversityId(),
+                order.getPickupLat(),
+                order.getPickupLng(),
+                order.getPaymentMode(),
+                order.getDeliveryFeeMinor()
+        ));
+    }
+
+    private static String generateTrackingCode() {
+        StringBuilder sb = new StringBuilder("DGY-");
+        for (int i = 0; i < 6; i++) {
+            sb.append(TRACKING_ALPHABET.charAt(RANDOM.nextInt(TRACKING_ALPHABET.length())));
+        }
+        return sb.toString();
+    }
+
+    private static String generateFourDigitPin() {
+        return String.format("%04d", RANDOM.nextInt(10_000));
+    }
+}
