@@ -32,7 +32,7 @@ CREATE TABLE campus_landmarks (
 
 CREATE INDEX idx_campus_landmarks_geo ON campus_landmarks USING GIST (location);
 
--- 2. Users & Upwork-Style Vetted Runners (Ban-Proof Fingerprints)
+-- 2. Users & Vetted Campus Couriers (Ban-Proof Fingerprints)
 CREATE TABLE users (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     university_id   UUID         REFERENCES universities(id),
