@@ -3,8 +3,8 @@
 | Ticket | Module | Status | Summary & Team Integration Hooks |
 | :--- | :--- | :--- | :--- |
 | **BE-01** | `identity` | **DONE** | Student Sign-Up (`/api/v1/auth/register`), Login (`/login`), 10s Light Guest Checkout (`/guest`), JWT `HS256` auth filter. |
-| **BE-02** | `identity` | **DONE** | Runner KYC (`/api/v1/runners/kyc`) with ban-proof `(university_id, matric_number)` & `bank_account_hash`, exposing `IdentityFacade`. |
+| **BE-02** | `identity` | **DONE** | Courier KYC (`/api/v1/runners/kyc`) with ban-proof `(university_id, matric_number)` & `bank_account_hash`, exposing `IdentityFacade`. |
 | **BE-03** | `campus` | Pending | University, Zone, Landmark CRUD (PostGIS). Implement `DeliveryPricingPort` bean to override default fare calculator. |
-| **BE-04** | `wallet` | Pending | Double-entry `LedgerService` backed by `CommissionCalculator`. Implement `DeliverySettlementPort` bean for atomic settlement. |
+| **BE-04** | `wallet` | **DONE** | Double-entry `LedgerService` (`V3__wallet_concurrency_and_system_index.sql`), `WalletController` (`/api/v1/wallets/**`), `WalletFacade`, and `WalletDeliverySettlementAdapter`. |
 | **BE-05** | `delivery` | **DONE** | Order lifecycle (`V2__delivery_orders.sql`), `ESCROW` / `PAY_ON_DELIVERY`, 50m geofence, pickup photo + 4-digit OTPs, domain events. |
-| **BE-06** | `dispatch` + `geo` | Pending | Listen to `OrderReadyForDispatchEvent`, manage Runner `ONLINE` Redis heartbeat, `GEOADD`, and WebSocket 20s ping waves. |
+| **BE-06** | `dispatch` + `geo` | Pending | Listen to `OrderReadyForDispatchEvent`, check `WalletFacade.isCourierBlockedFromCashOrders(...)`, manage Courier `ONLINE` Redis heartbeat, `GEOADD`, and WebSocket 20s offer waves. |
