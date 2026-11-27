@@ -48,3 +48,5 @@ digiyac:
     jwt:
       secret: ${JWT_SECRET:change-this-to-a-long-random-256-bit-secret-in-local-dev}
       access-ttl-seconds: ${JWT_ACCESS_TTL_SECONDS:3600}
+  wallet:
+    default-debt-limit-minor: ${DEFAULT_DEBT_LIMIT_MINOR:250000}
