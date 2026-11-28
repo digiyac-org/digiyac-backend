@@ -60,13 +60,19 @@ src/main/java/com/digiyac/core/
 - Docker & Docker Compose
 - *(No global Maven installation required — use the committed Maven Wrapper)*
 
-### 1. Configure Environment & Start Infrastructure
+### 1. Run Full Stack with Docker (Recommended)
 ```bash
 cp .env.example .env
-docker compose -f infra/docker-compose.yml up -d
+docker compose -f infra/docker-compose.yml up -d --build
+```
+This starts PostgreSQL 16 + PostGIS (`5432`), Redis 7 (`6379`), and `digiyac-backend` (`8080`).
+
+### 2. Or Run Infrastructure Only + Local API
+Start only PostgreSQL and Redis in Docker:
+```bash
+docker compose -f infra/docker-compose.yml up -d postgres redis
 ```
 
-### 2. Run Tests & Start the API
 **Windows (PowerShell):**
 ```powershell
 .\mvnw.cmd test
