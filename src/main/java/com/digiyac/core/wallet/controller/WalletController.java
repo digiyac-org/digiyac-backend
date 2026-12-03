@@ -28,7 +28,7 @@ public class WalletController {
     @GetMapping("/me")
     public ApiResponse<WalletSummaryResponse> myWallet(
             @AuthenticationPrincipal AuthenticatedUser currentUser,
-            @RequestParam(defaultValue = "NGN") String currency
+            @RequestParam(defaultValue = "GHS") String currency
     ) {
         return ApiResponse.ok(ledgerService.getOrCreateUserWallet(currentUser.userId(), currency));
     }
@@ -36,7 +36,7 @@ public class WalletController {
     @GetMapping("/me/transactions")
     public ApiResponse<List<WalletTransactionResponse>> myTransactions(
             @AuthenticationPrincipal AuthenticatedUser currentUser,
-            @RequestParam(defaultValue = "NGN") String currency
+            @RequestParam(defaultValue = "GHS") String currency
     ) {
         return ApiResponse.ok(ledgerService.getRecentTransactions(currentUser.userId(), currency));
     }
@@ -44,7 +44,7 @@ public class WalletController {
     @GetMapping("/system/summary")
     @PreAuthorize("hasAnyRole('ADMIN','SUPER_ADMIN')")
     public ApiResponse<PlatformFinanceSnapshot> systemSummary(
-            @RequestParam(defaultValue = "NGN") String currency
+            @RequestParam(defaultValue = "GHS") String currency
     ) {
         return ApiResponse.ok(ledgerService.getPlatformFinanceSnapshot(currency));
     }
