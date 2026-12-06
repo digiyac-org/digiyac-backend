@@ -1,6 +1,4 @@
-# Tech Lead owns the core backend and enforces review on wallet, payments, and migrations.
-* @Ortinate
-
+# Require Tech Lead review on financial ledger, payments, database migrations, infra, and CI.
 /src/main/java/com/digiyac/core/wallet/ @Ortinate
 /src/main/java/com/digiyac/core/payment/ @Ortinate
 /src/main/resources/db/migration/ @Ortinate

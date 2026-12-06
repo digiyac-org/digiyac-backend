@@ -26,7 +26,7 @@ Whether a student is sending keys, lecture notes, food, or a parcel to a friend 
 
 | Layer | Technology |
 | :--- | :--- |
-| **Language & Runtime** | Java 21+ (compiled with JDK 25 LTS, Virtual Threads enabled) |
+| **Language & Runtime** | Java 21 LTS (Virtual Threads enabled) |
 | **Framework** | Spring Boot 3.4.5 (Web, Security, Validation, Data JPA, WebSocket, Actuator) |
 | **Database & Spatial** | PostgreSQL 16 + PostGIS 3.4 + Hibernate Spatial + Flyway Migrations |
 | **Cache & Presence** | Redis 7 |
@@ -56,7 +56,7 @@ src/main/java/com/digiyac/core/
 ## Local Development Quickstart
 
 ### Prerequisites
-- JDK 21 or JDK 25 LTS
+- JDK 21 LTS
 - Docker & Docker Compose
 - *(No global Maven installation required — use the committed Maven Wrapper)*
 

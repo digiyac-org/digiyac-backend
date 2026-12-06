@@ -10,8 +10,8 @@ import java.util.UUID;
 @Component
 public class DefaultDeliveryPricingAdapter implements DeliveryPricingPort {
 
-    private static final long BASE_FEE_MINOR = 50_000L;
-    private static final long PER_KM_AFTER_500M_MINOR = 15_000L;
+    private static final long BASE_FEE_MINOR = 1_000L;
+    private static final long PER_KM_AFTER_500M_MINOR = 300L;
     private static final int DEFAULT_COMMISSION_BPS = 2000;
 
     @Override
@@ -19,6 +19,6 @@ public class DefaultDeliveryPricingAdapter implements DeliveryPricingPort {
         double meters = GeoDistance.distanceMeters(pickupLat, pickupLng, dropoffLat, dropoffLng);
         long extraKm = meters > 500.0 ? Math.round(Math.ceil((meters - 500.0) / 1000.0)) : 0L;
         long totalFee = BASE_FEE_MINOR + (extraKm * PER_KM_AFTER_500M_MINOR);
-        return new FeeQuote(Money.ofMinor(totalFee, "NGN"), DEFAULT_COMMISSION_BPS);
+        return new FeeQuote(Money.ofMinor(totalFee, "GHS"), DEFAULT_COMMISSION_BPS);
     }
 }
