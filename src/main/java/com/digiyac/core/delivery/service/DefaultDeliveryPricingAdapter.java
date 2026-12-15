@@ -10,15 +10,16 @@ import java.util.UUID;
 @Component
 public class DefaultDeliveryPricingAdapter implements DeliveryPricingPort {
 
-    private static final long BASE_FEE_MINOR = 1_000L;
-    private static final long PER_KM_AFTER_500M_MINOR = 300L;
+    public static final long BASE_FEE_MINOR = 500L;
+    public static final double DISTANCE_STEP_METERS = 100.0;
+    public static final long FEE_PER_STEP_MINOR = 100L;
     private static final int DEFAULT_COMMISSION_BPS = 2000;
 
     @Override
     public FeeQuote quote(UUID universityId, double pickupLat, double pickupLng, double dropoffLat, double dropoffLng) {
         double meters = GeoDistance.distanceMeters(pickupLat, pickupLng, dropoffLat, dropoffLng);
-        long extraKm = meters > 500.0 ? Math.round(Math.ceil((meters - 500.0) / 1000.0)) : 0L;
-        long totalFee = BASE_FEE_MINOR + (extraKm * PER_KM_AFTER_500M_MINOR);
+        long distanceSteps = meters > 0.0 ? Math.round(Math.ceil(meters / DISTANCE_STEP_METERS)) : 0L;
+        long totalFee = BASE_FEE_MINOR + (distanceSteps * FEE_PER_STEP_MINOR);
         return new FeeQuote(Money.ofMinor(totalFee, "GHS"), DEFAULT_COMMISSION_BPS);
     }
 }
