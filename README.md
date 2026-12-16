@@ -65,7 +65,7 @@ src/main/java/com/digiyac/core/
 cp .env.example .env
 docker compose -f infra/docker-compose.yml up -d --build
 ```
-This starts PostgreSQL 16 + PostGIS (`5432`), Redis 7 (`6379`), and `digiyac-backend` (`8080`).
+This starts PostgreSQL 16 + PostGIS (`5433` on your machine, `5432` in Docker), Redis 7 (`6379`), and `digiyac-backend` (`8080`). The host port is configurable with `POSTGRES_HOST_PORT` in `.env`.
 
 ### 2. Or Run Infrastructure Only + Local API
 Start only PostgreSQL and Redis in Docker:
@@ -76,13 +76,14 @@ docker compose -f infra/docker-compose.yml up -d postgres redis
 **Windows (PowerShell):**
 ```powershell
 .\mvnw.cmd test
+$env:POSTGRES_PORT = "5433"
 .\mvnw.cmd spring-boot:run
 ```
 
 **macOS / Linux:**
 ```bash
 ./mvnw test
-./mvnw spring-boot:run
+POSTGRES_PORT=5433 ./mvnw spring-boot:run
 ```
 
 ### 3. Verify Endpoints
@@ -93,6 +94,15 @@ docker compose -f infra/docker-compose.yml up -d postgres redis
 ---
 
 ## Core API Overview
+
+- **Courier Location:** `POST /api/v1/courier/location`
+- **Courier Availability:** `GET|PUT /api/v1/courier/availability`
+- **Dispatch Offers:** `GET /api/v1/courier/dispatch/offers`, `GET /api/v1/courier/dispatch/offers/{offerId}`, `POST .../{offerId}/accept`, `POST .../{offerId}/reject`
+
+- **Campus Management:** `GET /api/v1/universities`, `GET /api/v1/universities/{universityId}`, `GET /api/v1/universities/{universityId}/landmarks`, `GET /api/v1/universities/{universityId}/fare-config`
+- **Administrative Campus Operations:** `POST /api/v1/admin/universities`, `PUT /api/v1/admin/universities/{universityId}`, `PATCH /api/v1/admin/universities/{universityId}/status`, `PUT /api/v1/admin/universities/{universityId}/boundary`
+- **Landmark Operations:** `POST /api/v1/admin/universities/{universityId}/landmarks`, `PUT /api/v1/admin/landmarks/{landmarkId}`, `PATCH /api/v1/admin/landmarks/{landmarkId}/status`
+- **Fare Configuration:** `POST|PUT /api/v1/admin/universities/{universityId}/fare-config`
 
 - **Authentication & Identity:** `POST /api/v1/auth/register`, `POST /api/v1/auth/login`, `POST /api/v1/auth/guest`, `GET /api/v1/auth/me`
 - **Courier KYC:** `POST /api/v1/runners/kyc`, `GET /api/v1/runners/kyc/me`

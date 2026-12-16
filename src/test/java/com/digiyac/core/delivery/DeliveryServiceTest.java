@@ -1,6 +1,7 @@
 package com.digiyac.core.delivery;
 
 import com.digiyac.core.common.DomainException;
+import com.digiyac.core.common.Money;
 import com.digiyac.core.delivery.dto.CompleteDeliveryRequest;
 import com.digiyac.core.delivery.dto.ConfirmPickupRequest;
 import com.digiyac.core.delivery.dto.CreateDeliveryOrderRequest;
@@ -10,7 +11,8 @@ import com.digiyac.core.delivery.dto.OrderCreatedResponse;
 import com.digiyac.core.delivery.entity.DeliveryOrderEntity;
 import com.digiyac.core.delivery.port.DeliverySettlementPort;
 import com.digiyac.core.delivery.repository.DeliveryOrderRepository;
-import com.digiyac.core.delivery.service.DefaultDeliveryPricingAdapter;
+import com.digiyac.core.delivery.port.DeliveryPricingPort;
+import com.digiyac.core.delivery.port.FeeQuote;
 import com.digiyac.core.delivery.service.DeliveryService;
 import com.digiyac.core.identity.AccountTier;
 import com.digiyac.core.identity.IdentityFacade;
@@ -92,7 +94,9 @@ class DeliveryServiceTest {
         deliveryService = new DeliveryService(
                 orderRepository,
                 identityFacade,
-                new DefaultDeliveryPricingAdapter(),
+                (DeliveryPricingPort) (universityId, pickupLandmarkId, dropoffLandmarkId,
+                                         pickupLat, pickupLng, dropoffLat, dropoffLng)
+                        -> new FeeQuote(Money.ofMinor(1_000L, "GHS"), 2000),
                 settlementPort,
                 new BCryptPasswordEncoder(),
                 publishedEvents::add

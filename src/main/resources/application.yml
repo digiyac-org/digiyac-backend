@@ -50,3 +50,14 @@ digiyac:
       access-ttl-seconds: ${JWT_ACCESS_TTL_SECONDS:3600}
   wallet:
     default-debt-limit-minor: ${DEFAULT_DEBT_LIMIT_MINOR:5000}
+  dispatch:
+    geo-key: ${DISPATCH_GEO_KEY:digiyac:couriers:geo}
+    availability-key-prefix: ${DISPATCH_AVAILABILITY_PREFIX:digiyac:couriers:availability}
+    heartbeat-prefix: ${DISPATCH_HEARTBEAT_PREFIX:digiyac:couriers:heartbeat}
+    heartbeat-seconds: ${DISPATCH_HEARTBEAT_SECONDS:90}
+    initial-radius-meters: ${DISPATCH_INITIAL_RADIUS_METERS:3000}
+    radius-expansion-meters: ${DISPATCH_RADIUS_EXPANSION_METERS:3000}
+    max-radius-meters: ${DISPATCH_MAX_RADIUS_METERS:15000}
+    couriers-per-wave: ${DISPATCH_COURIERS_PER_WAVE:3}
+    max-attempts: ${DISPATCH_MAX_ATTEMPTS:5}
+    offer-window-seconds: ${DISPATCH_OFFER_WINDOW_SECONDS:20}
