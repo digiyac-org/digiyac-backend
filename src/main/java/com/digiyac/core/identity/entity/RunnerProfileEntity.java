@@ -96,7 +96,31 @@ public class RunnerProfileEntity {
     public String getGuarantorPhone() { return guarantorPhone; }
     public TransportMode getTransportMode() { return transportMode; }
     public RunnerKycStatus getKycStatus() { return kycStatus; }
-    public void updateKycStatus(RunnerKycStatus kycStatus) { this.kycStatus = kycStatus; }
+    public void updateKycStatus(RunnerKycStatus kycStatus) {
+        this.kycStatus = kycStatus;
+        if (kycStatus != RunnerKycStatus.APPROVED) {
+            this.online = false;
+        }
+    }
+    public void resubmit(
+            UUID universityId,
+            String matricNumber,
+            String bankAccountHash,
+            String idDocumentUrl,
+            String liveSelfieUrl,
+            String guarantorPhone,
+            TransportMode transportMode
+    ) {
+        this.universityId = universityId;
+        this.matricNumber = matricNumber;
+        this.bankAccountHash = bankAccountHash;
+        this.idDocumentUrl = idDocumentUrl;
+        this.liveSelfieUrl = liveSelfieUrl;
+        this.guarantorPhone = guarantorPhone;
+        this.transportMode = transportMode;
+        this.kycStatus = RunnerKycStatus.PENDING_APPROVAL;
+        this.online = false;
+    }
     public void setKycStatusForTest(RunnerKycStatus kycStatus) { this.kycStatus = kycStatus; }
     public int getTrustTier() { return trustTier; }
     public BigDecimal getRatingAvg() { return ratingAvg; }

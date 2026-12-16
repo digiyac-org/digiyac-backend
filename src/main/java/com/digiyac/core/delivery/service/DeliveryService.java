@@ -14,12 +14,15 @@ import com.digiyac.core.delivery.dto.OrderCreatedResponse;
 import com.digiyac.core.delivery.dto.PublicTrackingResponse;
 import com.digiyac.core.delivery.entity.DeliveryOrderEntity;
 import com.digiyac.core.delivery.event.OrderAssignedEvent;
+import com.digiyac.core.delivery.event.OrderCancelledEvent;
 import com.digiyac.core.delivery.event.OrderDeliveredEvent;
 import com.digiyac.core.delivery.event.OrderDisputedEvent;
 import com.digiyac.core.delivery.event.OrderReadyForDispatchEvent;
+import com.digiyac.core.delivery.port.DeliveryDispatchPort;
 import com.digiyac.core.delivery.port.DeliveryPricingPort;
 import com.digiyac.core.delivery.port.DeliverySettlementPort;
 import com.digiyac.core.delivery.port.FeeQuote;
+import com.digiyac.core.delivery.port.OpenDispatchOrderView;
 import com.digiyac.core.delivery.repository.DeliveryOrderRepository;
 import com.digiyac.core.identity.AuthenticatedUser;
 import com.digiyac.core.identity.IdentityFacade;
@@ -36,7 +39,7 @@ import java.util.UUID;
 
 @Service
 @Transactional(readOnly = true)
-public class DeliveryService {
+public class DeliveryService implements DeliveryDispatchPort {
 
     static final double ARRIVAL_GEOFENCE_METERS = 50.0;
     private static final String TRACKING_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -214,7 +217,9 @@ public class DeliveryService {
             throw DomainException.forbidden("Only the requester or an admin can cancel this order");
         }
         order.cancel();
-        return DeliveryOrderResponse.from(orderRepository.save(order));
+        DeliveryOrderEntity saved = orderRepository.save(order);
+        eventPublisher.publishEvent(new OrderCancelledEvent(saved.getId()));
+        return DeliveryOrderResponse.from(saved);
     }
 
     public DeliveryOrderResponse getOrder(UUID orderId, AuthenticatedUser actor) {
@@ -276,15 +281,40 @@ public class DeliveryService {
         }
     }
 
-    private void publishReadyForDispatch(DeliveryOrderEntity order) {
-        eventPublisher.publishEvent(new OrderReadyForDispatchEvent(
+    @Override
+    public List<OpenDispatchOrderView> findSearchingOrdersByUniversity(UUID universityId) {
+        return orderRepository.findByUniversityIdAndStatusOrderByCreatedAtAsc(universityId, OrderStatus.SEARCHING_RUNNER)
+                .stream()
+                .map(DeliveryService::toOpenDispatchView)
+                .toList();
+    }
+
+    @Override
+    public List<OpenDispatchOrderView> findAllSearchingOrders() {
+        return orderRepository.findByStatusOrderByCreatedAtAsc(OrderStatus.SEARCHING_RUNNER)
+                .stream()
+                .map(DeliveryService::toOpenDispatchView)
+                .toList();
+    }
+
+    private static OpenDispatchOrderView toOpenDispatchView(DeliveryOrderEntity order) {
+        return new OpenDispatchOrderView(
                 order.getId(),
+                order.getTrackingCode(),
                 order.getUniversityId(),
+                order.getRequesterId(),
+                order.getPickupLabel(),
+                order.getDropoffLabel(),
+                order.getPackageDescription(),
                 order.getPickupLat(),
                 order.getPickupLng(),
                 order.getPaymentMode(),
                 order.getDeliveryFeeMinor()
-        ));
+        );
+    }
+
+    private void publishReadyForDispatch(DeliveryOrderEntity order) {
+        eventPublisher.publishEvent(toOpenDispatchView(order).toDispatchEvent());
     }
 
     private static String generateTrackingCode() {

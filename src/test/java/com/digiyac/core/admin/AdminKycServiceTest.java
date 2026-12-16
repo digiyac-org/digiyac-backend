@@ -90,8 +90,15 @@ class AdminKycServiceTest {
                     case "existsByUniversityIdAndMatricNumberIgnoreCase" -> profiles.values().stream()
                             .anyMatch(p -> p.getUniversityId().equals(args[0])
                                     && p.getMatricNumber().equalsIgnoreCase((String) args[1]));
+                    case "existsByUniversityIdAndMatricNumberIgnoreCaseAndUserIdNot" -> profiles.values().stream()
+                            .anyMatch(p -> p.getUniversityId().equals(args[0])
+                                    && p.getMatricNumber().equalsIgnoreCase((String) args[1])
+                                    && !p.getUserId().equals(args[2]));
                     case "existsByBankAccountHash" -> profiles.values().stream()
                             .anyMatch(p -> p.getBankAccountHash().equals(args[0]));
+                    case "existsByBankAccountHashAndUserIdNot" -> profiles.values().stream()
+                            .anyMatch(p -> p.getBankAccountHash().equals(args[0])
+                                    && !p.getUserId().equals(args[1]));
                     case "findByKycStatusOrderByCreatedAtDesc" -> profiles.values().stream()
                             .filter(p -> p.getKycStatus() == args[0])
                             .sorted(Comparator.comparing(RunnerProfileEntity::getCreatedAt).reversed())
@@ -169,5 +176,46 @@ class AdminKycServiceTest {
 
         AuthTokenResponse login = identityService.login(new LoginRequest("lead@digiyac.local", "AdminPass123!"));
         assertThat(login.user().role()).isEqualTo(UserRole.SUPER_ADMIN);
+    }
+
+    @Test
+    void rejectedCourierCanResubmitIntoQueueButSuspendedCannot() {
+        AuthTokenResponse student = identityService.registerStudent(new RegisterStudentRequest(
+                "Kwame Owusu", "+233240000222", "kwame@ttu.edu.gh", "Secret123!", ttuId
+        ));
+        UUID userId = student.user().id();
+
+        identityService.submitRunnerKyc(userId, new SubmitRunnerKycRequest(
+                ttuId, "0721000789", "MTN", "0240000222",
+                "https://cdn.digiyac.gh/blurry.jpg", "https://cdn.digiyac.gh/selfie.jpg",
+                "+233249999000", TransportMode.FOOT
+        ));
+        identityService.reviewRunnerKyc(userId, RunnerKycStatus.REJECTED);
+        assertThat(identityService.listRunnerKycApplications(RunnerKycStatus.PENDING_APPROVAL)).isEmpty();
+
+        // Resubmit with clearer ID photo using same matric & payout account
+        var resubmitted = identityService.submitRunnerKyc(userId, new SubmitRunnerKycRequest(
+                ttuId, "0721000789", "MTN", "0240000222",
+                "https://cdn.digiyac.gh/clear-id.jpg", "https://cdn.digiyac.gh/clear-selfie.jpg",
+                "+233249999000", TransportMode.BICYCLE
+        ));
+        assertThat(resubmitted.kycStatus()).isEqualTo(RunnerKycStatus.PENDING_APPROVAL);
+        assertThat(resubmitted.transportMode()).isEqualTo(TransportMode.BICYCLE);
+        assertThat(identityService.listRunnerKycApplications(RunnerKycStatus.PENDING_APPROVAL)).hasSize(1);
+
+        // Approve then refresh session -> role immediately promoted to RUNNER
+        identityService.reviewRunnerKyc(userId, RunnerKycStatus.APPROVED);
+        AuthTokenResponse refreshed = identityService.refreshSession(userId);
+        assertThat(refreshed.user().role()).isEqualTo(UserRole.RUNNER);
+
+        // Suspend -> cannot resubmit KYC
+        identityService.reviewRunnerKyc(userId, RunnerKycStatus.SUSPENDED);
+        assertThatThrownBy(() -> identityService.submitRunnerKyc(userId, new SubmitRunnerKycRequest(
+                ttuId, "0721000789", "MTN", "0240000222",
+                "https://cdn.digiyac.gh/new.jpg", "https://cdn.digiyac.gh/new-selfie.jpg",
+                "+233249999000", TransportMode.FOOT
+        )))
+                .isInstanceOf(DomainException.class)
+                .hasMessageContaining("Suspended");
     }
 }

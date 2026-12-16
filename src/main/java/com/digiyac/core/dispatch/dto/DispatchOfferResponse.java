@@ -8,8 +8,12 @@ import java.util.UUID;
 public record DispatchOfferResponse(
         UUID offerId,
         UUID orderId,
+        String trackingCode,
         UUID universityId,
         UUID runnerId,
+        String pickupLabel,
+        String dropoffLabel,
+        String packageDescription,
         double pickupLat,
         double pickupLng,
         PaymentMode paymentMode,

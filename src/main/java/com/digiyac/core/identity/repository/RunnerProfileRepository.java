@@ -11,7 +11,11 @@ public interface RunnerProfileRepository extends JpaRepository<RunnerProfileEnti
 
     boolean existsByUniversityIdAndMatricNumberIgnoreCase(UUID universityId, String matricNumber);
 
+    boolean existsByUniversityIdAndMatricNumberIgnoreCaseAndUserIdNot(UUID universityId, String matricNumber, UUID userId);
+
     boolean existsByBankAccountHash(String bankAccountHash);
+
+    boolean existsByBankAccountHashAndUserIdNot(String bankAccountHash, UUID userId);
 
     List<RunnerProfileEntity> findByKycStatusOrderByCreatedAtDesc(RunnerKycStatus kycStatus);
 

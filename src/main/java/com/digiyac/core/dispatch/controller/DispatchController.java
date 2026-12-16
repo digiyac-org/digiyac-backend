@@ -29,6 +29,14 @@ public class DispatchController {
         this.dispatchService = dispatchService;
     }
 
+    @GetMapping("/presence/me")
+    public ApiResponse<RunnerPresenceResponse> myPresence(
+            @AuthenticationPrincipal AuthenticatedUser currentUser,
+            @RequestParam UUID universityId
+    ) {
+        return ApiResponse.ok(dispatchService.getPresence(currentUser.userId(), universityId));
+    }
+
     @PostMapping("/presence/online")
     public ApiResponse<RunnerPresenceResponse> goOnline(
             @AuthenticationPrincipal AuthenticatedUser currentUser,
