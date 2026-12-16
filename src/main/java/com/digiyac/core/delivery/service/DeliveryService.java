@@ -73,6 +73,8 @@ public class DeliveryService {
 
         FeeQuote quote = pricingPort.quote(
                 request.universityId(),
+                request.pickupLandmarkId(),
+                request.dropoffLandmarkId(),
                 request.pickupLat(),
                 request.pickupLng(),
                 request.dropoffLat(),

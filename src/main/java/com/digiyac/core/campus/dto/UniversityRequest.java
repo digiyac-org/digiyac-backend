@@ -1,0 +1,21 @@
+package com.digiyac.core.campus.dto;
+
+import jakarta.validation.constraints.DecimalMin;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.PositiveOrZero;
+import jakarta.validation.constraints.Size;
+
+import java.math.BigDecimal;
+
+public record UniversityRequest(
+        @NotBlank @Size(max = 160) String name,
+        @NotBlank @Size(max = 80) String slug,
+        @NotBlank @Size(min = 3, max = 3) String currency,
+        @PositiveOrZero long baseFeeMinor,
+        @PositiveOrZero @Max(10_000) int commissionBps,
+        @PositiveOrZero long debtLimitMinor,
+        @NotNull @DecimalMin("1.0000") BigDecimal surgeMultiplier
+) {
+}
