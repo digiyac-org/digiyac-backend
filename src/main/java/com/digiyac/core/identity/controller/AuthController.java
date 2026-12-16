@@ -48,4 +48,9 @@ public class AuthController {
     public ApiResponse<UserSummary> me(@AuthenticationPrincipal AuthenticatedUser currentUser) {
         return ApiResponse.ok(identityService.requireActiveUser(currentUser.userId()));
     }
+
+    @PostMapping("/refresh")
+    public ApiResponse<AuthTokenResponse> refresh(@AuthenticationPrincipal AuthenticatedUser currentUser) {
+        return ApiResponse.ok("Session refreshed", identityService.refreshSession(currentUser.userId()));
+    }
 }

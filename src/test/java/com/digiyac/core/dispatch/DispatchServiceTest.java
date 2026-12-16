@@ -2,7 +2,10 @@ package com.digiyac.core.dispatch;
 
 import com.digiyac.core.delivery.PaymentMode;
 import com.digiyac.core.delivery.event.OrderAssignedEvent;
+import com.digiyac.core.delivery.event.OrderCancelledEvent;
 import com.digiyac.core.delivery.event.OrderReadyForDispatchEvent;
+import com.digiyac.core.delivery.port.DeliveryDispatchPort;
+import com.digiyac.core.delivery.port.OpenDispatchOrderView;
 import com.digiyac.core.dispatch.dto.DispatchOfferResponse;
 import com.digiyac.core.dispatch.dto.RunnerPresenceRequest;
 import com.digiyac.core.dispatch.dto.RunnerPresenceResponse;
@@ -36,6 +39,7 @@ class DispatchServiceTest {
     private UUID ttuId;
     private Set<UUID> cashBlockedRunners;
     private Map<UUID, NearbyRunner> onlineRunners;
+    private List<OpenDispatchOrderView> searchingOrders;
     private List<DispatchOfferResponse> pushedOffers;
     private DispatchService dispatchService;
 
@@ -44,6 +48,7 @@ class DispatchServiceTest {
         ttuId = UUID.fromString("11111111-1111-1111-1111-111111111111");
         cashBlockedRunners = new HashSet<>();
         onlineRunners = new HashMap<>();
+        searchingOrders = new ArrayList<>();
         pushedOffers = new ArrayList<>();
 
         IdentityFacade identityFacade = new IdentityFacade() {
@@ -94,11 +99,26 @@ class DispatchServiceTest {
             }
         };
 
+        DeliveryDispatchPort deliveryDispatchPort = new DeliveryDispatchPort() {
+            @Override
+            public List<OpenDispatchOrderView> findSearchingOrdersByUniversity(UUID universityId) {
+                return searchingOrders.stream()
+                        .filter(o -> o.universityId().equals(universityId))
+                        .toList();
+            }
+
+            @Override
+            public List<OpenDispatchOrderView> findAllSearchingOrders() {
+                return List.copyOf(searchingOrders);
+            }
+        };
+
         Clock fixedClock = Clock.fixed(Instant.parse("2026-12-16T08:00:00Z"), ZoneOffset.UTC);
         dispatchService = new DispatchService(
                 identityFacade,
                 walletFacade,
                 presencePort,
+                deliveryDispatchPort,
                 (runnerId, offer) -> pushedOffers.add(offer),
                 90L,
                 fixedClock
@@ -106,11 +126,13 @@ class DispatchServiceTest {
     }
 
     @Test
-    void payOnDeliveryWaveFiltersCashBlockedRunnersAndClearsOnAssignment() {
+    void payOnDeliveryWaveFiltersCashBlockedAndSelfRequesterAndClearsOnAssignment() {
+        UUID requesterRunner = UUID.randomUUID();
         UUID blockedRunner = UUID.randomUUID();
         UUID eligibleRunner = UUID.randomUUID();
         cashBlockedRunners.add(blockedRunner);
 
+        dispatchService.goOnline(requesterRunner, new RunnerPresenceRequest(ttuId, 4.9075, -1.7555));
         RunnerPresenceResponse blockedPresence = dispatchService.goOnline(
                 blockedRunner, new RunnerPresenceRequest(ttuId, 4.9075, -1.7555)
         );
@@ -121,16 +143,42 @@ class DispatchServiceTest {
 
         UUID orderId = UUID.randomUUID();
         dispatchService.onOrderReadyForDispatch(new OrderReadyForDispatchEvent(
-                orderId, ttuId, 4.9075, -1.7555, PaymentMode.PAY_ON_DELIVERY, 800L
+                orderId, "DGY-123456", ttuId, requesterRunner,
+                "Oduro Block", "Ahanta Hall", "Laptop charger",
+                4.9075, -1.7555, PaymentMode.PAY_ON_DELIVERY, 800L
         ));
 
         assertThat(pushedOffers).hasSize(1);
         assertThat(pushedOffers.getFirst().runnerId()).isEqualTo(eligibleRunner);
+        assertThat(pushedOffers.getFirst().pickupLabel()).isEqualTo("Oduro Block");
+        assertThat(pushedOffers.getFirst().dropoffLabel()).isEqualTo("Ahanta Hall");
+        assertThat(dispatchService.listActiveOffersForRunner(requesterRunner)).isEmpty();
         assertThat(dispatchService.listActiveOffersForRunner(blockedRunner)).isEmpty();
         assertThat(dispatchService.listActiveOffersForRunner(eligibleRunner)).hasSize(1);
 
         dispatchService.onOrderAssigned(new OrderAssignedEvent(orderId, "DGY-123456", eligibleRunner));
         assertThat(dispatchService.listActiveOffersForRunner(eligibleRunner)).isEmpty();
+    }
+
+    @Test
+    void courierComingOnlineAfterOrderCreationReceivesPendingOrderImmediately() {
+        UUID requesterId = UUID.randomUUID();
+        UUID orderId = UUID.randomUUID();
+        searchingOrders.add(new OpenDispatchOrderView(
+                orderId, "DGY-999111", ttuId, requesterId,
+                "Faculty of Engineering", "Nzema Mensah Hall", "Lecture notes",
+                4.9075, -1.7555, PaymentMode.ESCROW, 700L
+        ));
+
+        UUID lateCourier = UUID.randomUUID();
+        dispatchService.goOnline(lateCourier, new RunnerPresenceRequest(ttuId, 4.9076, -1.7554));
+
+        assertThat(dispatchService.getPresence(lateCourier, ttuId).online()).isTrue();
+        assertThat(dispatchService.listActiveOffersForRunner(lateCourier)).hasSize(1);
+        assertThat(dispatchService.listActiveOffersForRunner(lateCourier).getFirst().trackingCode()).isEqualTo("DGY-999111");
+
+        dispatchService.onOrderCancelled(new OrderCancelledEvent(orderId));
+        assertThat(dispatchService.listActiveOffersForRunner(lateCourier)).isEmpty();
     }
 
     @Test
@@ -147,17 +195,16 @@ class DispatchServiceTest {
 
         UUID orderId = UUID.randomUUID();
         dispatchService.onOrderReadyForDispatch(new OrderReadyForDispatchEvent(
-                orderId, ttuId, 4.9075, -1.7555, PaymentMode.ESCROW, 900L
+                orderId, "DGY-555222", ttuId, UUID.randomUUID(),
+                "TTU Main Campus", "SRC Hall", "Hostel key",
+                4.9075, -1.7555, PaymentMode.ESCROW, 900L
         ));
 
-        // First wave sends to top 3 runners
         assertThat(pushedOffers).hasSize(3);
-        List<DispatchOfferResponse> initialWave = List.copyOf(pushedOffers);
+        DispatchOfferResponse first = pushedOffers.getFirst();
 
-        // All 3 decline -> triggers next wave to runner4
-        for (DispatchOfferResponse offer : initialWave) {
-            dispatchService.declineOffer(offer.offerId(), offer.runnerId());
-        }
+        // Single decline opens 1 wave slot -> runner4 is immediately offered
+        dispatchService.declineOffer(first.offerId(), first.runnerId());
 
         assertThat(pushedOffers).hasSize(4);
         assertThat(pushedOffers.getLast().runnerId()).isEqualTo(runner4);

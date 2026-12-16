@@ -3,7 +3,10 @@ package com.digiyac.core.dispatch.service;
 import com.digiyac.core.common.DomainException;
 import com.digiyac.core.delivery.PaymentMode;
 import com.digiyac.core.delivery.event.OrderAssignedEvent;
+import com.digiyac.core.delivery.event.OrderCancelledEvent;
 import com.digiyac.core.delivery.event.OrderReadyForDispatchEvent;
+import com.digiyac.core.delivery.port.DeliveryDispatchPort;
+import com.digiyac.core.delivery.port.OpenDispatchOrderView;
 import com.digiyac.core.dispatch.dto.DispatchOfferResponse;
 import com.digiyac.core.dispatch.dto.RunnerPresenceRequest;
 import com.digiyac.core.dispatch.dto.RunnerPresenceResponse;
@@ -14,6 +17,7 @@ import com.digiyac.core.wallet.WalletFacade;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.event.EventListener;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.time.Clock;
@@ -38,6 +42,7 @@ public class DispatchService {
     private final IdentityFacade identityFacade;
     private final WalletFacade walletFacade;
     private final RunnerPresencePort runnerPresencePort;
+    private final DeliveryDispatchPort deliveryDispatchPort;
     private final DispatchOfferPublisher offerPublisher;
     private final long heartbeatTtlSeconds;
     private final Clock clock;
@@ -51,16 +56,26 @@ public class DispatchService {
             IdentityFacade identityFacade,
             WalletFacade walletFacade,
             RunnerPresencePort runnerPresencePort,
+            DeliveryDispatchPort deliveryDispatchPort,
             DispatchOfferPublisher offerPublisher,
             @Value("${digiyac.dispatch.heartbeat-ttl-seconds:90}") long heartbeatTtlSeconds
     ) {
-        this(identityFacade, walletFacade, runnerPresencePort, offerPublisher, heartbeatTtlSeconds, Clock.systemUTC());
+        this(
+                identityFacade,
+                walletFacade,
+                runnerPresencePort,
+                deliveryDispatchPort,
+                offerPublisher,
+                heartbeatTtlSeconds,
+                Clock.systemUTC()
+        );
     }
 
     public DispatchService(
             IdentityFacade identityFacade,
             WalletFacade walletFacade,
             RunnerPresencePort runnerPresencePort,
+            DeliveryDispatchPort deliveryDispatchPort,
             DispatchOfferPublisher offerPublisher,
             long heartbeatTtlSeconds,
             Clock clock
@@ -68,15 +83,29 @@ public class DispatchService {
         this.identityFacade = identityFacade;
         this.walletFacade = walletFacade;
         this.runnerPresencePort = runnerPresencePort;
+        this.deliveryDispatchPort = deliveryDispatchPort;
         this.offerPublisher = offerPublisher;
         this.heartbeatTtlSeconds = Math.max(15L, heartbeatTtlSeconds);
         this.clock = clock;
+    }
+
+    public RunnerPresenceResponse getPresence(UUID runnerId, UUID universityId) {
+        boolean online = runnerPresencePort.isOnline(runnerId);
+        boolean cashBlocked = walletFacade.isCourierBlockedFromCashOrders(runnerId, DEFAULT_CURRENCY);
+        return new RunnerPresenceResponse(
+                runnerId,
+                universityId,
+                online,
+                cashBlocked,
+                online ? clock.instant().plusSeconds(heartbeatTtlSeconds) : null
+        );
     }
 
     public RunnerPresenceResponse goOnline(UUID runnerId, RunnerPresenceRequest request) {
         identityFacade.verifyEligibleRunner(runnerId, request.universityId());
         runnerPresencePort.markOnline(request.universityId(), runnerId, request.lat(), request.lng());
         boolean cashBlocked = walletFacade.isCourierBlockedFromCashOrders(runnerId, DEFAULT_CURRENCY);
+        dispatchSearchingOrdersForUniversity(request.universityId());
         return new RunnerPresenceResponse(
                 runnerId,
                 request.universityId(),
@@ -105,9 +134,33 @@ public class DispatchService {
 
     @EventListener
     public void onOrderAssigned(OrderAssignedEvent event) {
-        openOrdersById.remove(event.orderId());
-        declinedRunnersByOrderId.remove(event.orderId());
-        activeOffersById.values().removeIf(offer -> offer.orderId().equals(event.orderId()));
+        clearOrder(event.orderId());
+    }
+
+    @EventListener
+    public void onOrderCancelled(OrderCancelledEvent event) {
+        clearOrder(event.orderId());
+    }
+
+    @Scheduled(fixedDelayString = "${digiyac.dispatch.wave-sweep-ms:10000}")
+    public void sweepOpenOrders() {
+        purgeExpiredOffers();
+        List<OpenDispatchOrderView> searching = deliveryDispatchPort.findAllSearchingOrders();
+        for (OpenDispatchOrderView openOrder : searching) {
+            OrderReadyForDispatchEvent event = openOrder.toDispatchEvent();
+            openOrdersById.put(event.orderId(), event);
+            dispatchWave(event);
+        }
+    }
+
+    public void dispatchSearchingOrdersForUniversity(UUID universityId) {
+        purgeExpiredOffers();
+        List<OpenDispatchOrderView> searching = deliveryDispatchPort.findSearchingOrdersByUniversity(universityId);
+        for (OpenDispatchOrderView openOrder : searching) {
+            OrderReadyForDispatchEvent event = openOrder.toDispatchEvent();
+            openOrdersById.put(event.orderId(), event);
+            dispatchWave(event);
+        }
     }
 
     public List<DispatchOfferResponse> dispatchWave(OrderReadyForDispatchEvent event) {
@@ -123,6 +176,11 @@ public class DispatchService {
                 .map(DispatchOfferResponse::runnerId)
                 .forEach(alreadyOffered::add);
 
+        int remainingSlots = WAVE_SIZE - alreadyOffered.size();
+        if (remainingSlots <= 0) {
+            return List.of();
+        }
+
         List<NearbyRunner> nearby = runnerPresencePort.findNearbyOnlineRunners(
                 event.universityId(),
                 event.pickupLat(),
@@ -135,8 +193,11 @@ public class DispatchService {
         List<DispatchOfferResponse> wave = new ArrayList<>();
 
         for (NearbyRunner candidate : nearby) {
-            if (wave.size() >= WAVE_SIZE) {
+            if (wave.size() >= remainingSlots) {
                 break;
+            }
+            if (candidate.runnerId().equals(event.requesterId())) {
+                continue;
             }
             if (declined.contains(candidate.runnerId()) || alreadyOffered.contains(candidate.runnerId())) {
                 continue;
@@ -149,8 +210,12 @@ public class DispatchService {
             DispatchOfferResponse offer = new DispatchOfferResponse(
                     UUID.randomUUID(),
                     event.orderId(),
+                    event.trackingCode(),
                     event.universityId(),
                     candidate.runnerId(),
+                    event.pickupLabel(),
+                    event.dropoffLabel(),
+                    event.packageDescription(),
                     event.pickupLat(),
                     event.pickupLng(),
                     event.paymentMode(),
@@ -188,14 +253,16 @@ public class DispatchService {
                 .computeIfAbsent(offer.orderId(), ignored -> ConcurrentHashMap.newKeySet())
                 .add(runnerId);
 
-        boolean remainingOffersForOrder = activeOffersById.values().stream()
-                .anyMatch(active -> active.orderId().equals(offer.orderId()));
-        if (!remainingOffersForOrder) {
-            OrderReadyForDispatchEvent orderEvent = openOrdersById.get(offer.orderId());
-            if (orderEvent != null) {
-                dispatchWave(orderEvent);
-            }
+        OrderReadyForDispatchEvent orderEvent = openOrdersById.get(offer.orderId());
+        if (orderEvent != null) {
+            dispatchWave(orderEvent);
         }
+    }
+
+    private void clearOrder(UUID orderId) {
+        openOrdersById.remove(orderId);
+        declinedRunnersByOrderId.remove(orderId);
+        activeOffersById.values().removeIf(offer -> offer.orderId().equals(orderId));
     }
 
     private void purgeExpiredOffers() {
