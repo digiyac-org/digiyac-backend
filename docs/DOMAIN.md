@@ -25,7 +25,7 @@ Spring Boot 3.4 / Java 21 modular monolith for campus point-to-point delivery an
   - `identity` exposes `IdentityFacade` -> consumed by `delivery` (and planned `dispatch`, `wallet`); `config` (`SecurityConfig`) wires `identity.security.JwtAuthenticationFilter`.
   - `delivery` owns `DeliverySettlementPort` & `DeliveryPricingPort` and publishes Spring domain events (`OrderReadyForDispatchEvent`, `OrderAssignedEvent`, `OrderDeliveredEvent`, `OrderDisputedEvent`).
   - `wallet` implements `DeliverySettlementPort` via `WalletDeliverySettlementAdapter` (same ACID transaction) and exposes `WalletFacade` for `payment`, `dispatch`, and `admin`.
-  - `campus`, `dispatch`, `geo`, `payment`, `admin`, `comms` are currently scaffolded (`package-info.java` only); `campus` will implement `DeliveryPricingPort` (currently `DefaultDeliveryPricingAdapter` in `delivery`).
+  - `campus` implements `DeliveryPricingPort` (`@Primary CampusPricingAdapter`) and owns `University` & `CampusLandmark` CRUD; `geo` exposes `RunnerPresencePort` (Redis Geo + TTL heartbeat) -> consumed by `dispatch` alongside `IdentityFacade`, `WalletFacade`, and `delivery` events; `admin` consumes `AdminIdentityFacade`; `payment` and `comms` are currently scaffolded (`package-info.java` only).
 - **Boundary rules:**
   1. **Cross-module calls only via facades/ports/events:** Never import another module's `entity/`, `repository/`, or `service/` directly.
   2. **Money & ledger invariants:** All monetary columns/DTOs use `BIGINT`/`long` minor units (`*_minor` + `Money`, never `double`/`float`); wallet balances mutate only through balanced, idempotent `LedgerEntry` + `LedgerPosting` writes.
