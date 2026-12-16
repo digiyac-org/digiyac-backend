@@ -50,3 +50,9 @@ digiyac:
       access-ttl-seconds: ${JWT_ACCESS_TTL_SECONDS:3600}
   wallet:
     default-debt-limit-minor: ${DEFAULT_DEBT_LIMIT_MINOR:5000}
+  admin:
+    bootstrap:
+      email: ${SUPER_ADMIN_EMAIL:}
+      phone: ${SUPER_ADMIN_PHONE:+233200000001}
+      full-name: ${SUPER_ADMIN_FULL_NAME:DIGIYAC Lead Admin}
+      password: ${SUPER_ADMIN_PASSWORD:}

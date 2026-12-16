@@ -2,6 +2,8 @@ package com.digiyac.core.identity.service;
 
 import com.digiyac.core.common.DomainException;
 import com.digiyac.core.identity.AccountTier;
+import com.digiyac.core.identity.AdminIdentityFacade;
+import com.digiyac.core.identity.AdminRunnerKycView;
 import com.digiyac.core.identity.IdentityFacade;
 import com.digiyac.core.identity.RunnerEligibility;
 import com.digiyac.core.identity.RunnerKycStatus;
@@ -26,13 +28,17 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 @Service
 @Transactional(readOnly = true)
-public class IdentityService implements IdentityFacade {
+public class IdentityService implements IdentityFacade, AdminIdentityFacade {
 
     private final UserRepository userRepository;
     private final RunnerProfileRepository runnerProfileRepository;
@@ -211,6 +217,93 @@ public class IdentityService implements IdentityFacade {
                 profile.getUniversityId(),
                 profile.getTrustTier(),
                 profile.getTransportMode()
+        );
+    }
+
+    @Override
+    public List<AdminRunnerKycView> listRunnerKycApplications(RunnerKycStatus status) {
+        List<RunnerProfileEntity> profiles = status == null
+                ? runnerProfileRepository.findAllByOrderByCreatedAtDesc()
+                : runnerProfileRepository.findByKycStatusOrderByCreatedAtDesc(status);
+
+        if (profiles.isEmpty()) {
+            return List.of();
+        }
+
+        List<UUID> userIds = profiles.stream().map(RunnerProfileEntity::getUserId).toList();
+        Map<UUID, UserEntity> usersById = userRepository.findAllById(userIds).stream()
+                .collect(Collectors.toMap(UserEntity::getId, Function.identity()));
+
+        return profiles.stream()
+                .map(profile -> toAdminKycView(profile, usersById.get(profile.getUserId())))
+                .toList();
+    }
+
+    @Override
+    @Transactional
+    public AdminRunnerKycView reviewRunnerKyc(UUID runnerUserId, RunnerKycStatus targetStatus) {
+        if (targetStatus == null || targetStatus == RunnerKycStatus.PENDING_APPROVAL) {
+            throw new IllegalArgumentException("Target KYC status must be APPROVED, REJECTED, or SUSPENDED");
+        }
+        RunnerProfileEntity profile = runnerProfileRepository.findById(runnerUserId)
+                .orElseThrow(() -> DomainException.notFound("Runner KYC profile not found"));
+        UserEntity user = userRepository.findById(runnerUserId)
+                .orElseThrow(() -> DomainException.notFound("Runner user not found"));
+
+        profile.updateKycStatus(targetStatus);
+        RunnerProfileEntity savedProfile = runnerProfileRepository.save(profile);
+
+        if (targetStatus == RunnerKycStatus.APPROVED) {
+            user.promoteToRunner();
+            userRepository.save(user);
+        }
+
+        return toAdminKycView(savedProfile, user);
+    }
+
+    @Override
+    @Transactional
+    public boolean bootstrapSuperAdminIfConfigured(String email, String phone, String rawPassword, String fullName) {
+        if (rawPassword == null || rawPassword.isBlank() || email == null || email.isBlank() || phone == null || phone.isBlank()) {
+            return false;
+        }
+        String normalizedEmail = normalizeEmail(email);
+        String normalizedPhone = normalizePhone(phone);
+
+        if (userRepository.existsByEmailIgnoreCase(normalizedEmail) || userRepository.findByPhone(normalizedPhone).isPresent()) {
+            return false;
+        }
+
+        UserEntity admin = new UserEntity(
+                null,
+                fullName == null || fullName.isBlank() ? "DIGIYAC Lead Admin" : fullName.trim(),
+                normalizedPhone,
+                normalizedEmail,
+                passwordEncoder.encode(rawPassword),
+                UserRole.SUPER_ADMIN,
+                AccountTier.STANDARD
+        );
+        userRepository.save(admin);
+        return true;
+    }
+
+    private AdminRunnerKycView toAdminKycView(RunnerProfileEntity profile, UserEntity user) {
+        return new AdminRunnerKycView(
+                profile.getUserId(),
+                profile.getUniversityId(),
+                user != null ? user.getFullName() : "Unknown Student",
+                user != null ? user.getPhone() : "",
+                user != null ? user.getEmail() : null,
+                profile.getMatricNumber(),
+                profile.getTransportMode(),
+                profile.getIdDocumentUrl(),
+                profile.getLiveSelfieUrl(),
+                profile.getGuarantorPhone(),
+                profile.getKycStatus(),
+                profile.getTrustTier(),
+                profile.getRatingAvg(),
+                profile.isOnline(),
+                profile.getCreatedAt()
         );
     }
 

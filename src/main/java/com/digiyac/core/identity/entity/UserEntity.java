@@ -84,6 +84,12 @@ public class UserEntity {
         this.accountTier = AccountTier.STANDARD;
     }
 
+    public void promoteToRunner() {
+        if (this.role == UserRole.STUDENT) {
+            this.role = UserRole.RUNNER;
+        }
+    }
+
     public UUID getId() { return id; }
     public void setIdForTest(UUID id) { this.id = id; }
     public UUID getUniversityId() { return universityId; }

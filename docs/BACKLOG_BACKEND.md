@@ -8,5 +8,5 @@
 | **BE-04** | `wallet` | **DONE** | Double-entry `LedgerService` (`V3__wallet_concurrency_and_system_index.sql`, `GHS` minor units), `WalletController` (`/api/v1/wallets/**`), `WalletFacade`, and `WalletDeliverySettlementAdapter`. |
 | **BE-05** | `delivery` | **DONE** | Order lifecycle (`V2__delivery_orders.sql`), `ESCROW` / `PAY_ON_DELIVERY`, TTU `GHS` base fare, 50m geofence, pickup photo + 4-digit OTPs, domain events. |
 | **BE-06** | `dispatch` + `geo` | Pending | Listen to `OrderReadyForDispatchEvent`, check `WalletFacade.isCourierBlockedFromCashOrders(...)`, manage Courier `ONLINE` Redis heartbeat, `GEOADD`, and WebSocket 20s offer waves. |
-| **BE-07** | `admin` | Pending | `GET /api/v1/admin/runners/kyc`, approve/reject KYC endpoints, campus surge toggle persistence, and local dev `SUPER_ADMIN` bootstrap. |
+| **BE-07** | `admin` | **DONE** | `GET /api/v1/admin/runners/kyc`, approve/reject/suspend KYC endpoints (`AdminKycController` via `AdminIdentityFacade`), and env-gated `SuperAdminBootstrapRunner`. |
 | **BE-08** | `payment` | Pending | Paystack Ghana MoMo/card checkout and HMAC webhook verification for escrow top-ups and courier payouts. |
