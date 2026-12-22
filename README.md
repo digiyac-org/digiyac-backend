@@ -65,13 +65,14 @@ src/main/java/com/digiyac/core/
 cp .env.example .env
 docker compose -f infra/docker-compose.yml up -d --build
 ```
-This starts PostgreSQL 16 + PostGIS (`5432`), Redis 7 (`6379`), and `digiyac-backend` (`8080`).
+This starts PostgreSQL 16 + PostGIS (`5433` on the host), Redis 7 (`6379`), and `digiyac-backend` (`8080`). PostgreSQL's host port is configurable with `POSTGRES_HOST_PORT` in `.env`.
 
 ### 2. Or Run Infrastructure Only + Local API
 Start only PostgreSQL and Redis in Docker:
 ```bash
 docker compose -f infra/docker-compose.yml up -d postgres redis
 ```
+PostgreSQL is exposed on host port `5433` by default, avoiding conflicts with a local PostgreSQL server on `5432`. To use another port, set `POSTGRES_HOST_PORT` in `.env`; when running the API locally, set `POSTGRES_PORT` to that same port (for example, `POSTGRES_PORT=5433 ./mvnw spring-boot:run`).
 
 **Windows (PowerShell):**
 ```powershell
