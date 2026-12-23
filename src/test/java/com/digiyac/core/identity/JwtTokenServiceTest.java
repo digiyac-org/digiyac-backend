@@ -25,13 +25,13 @@ class JwtTokenServiceTest {
 
         UUID userId = UUID.randomUUID();
         UUID campusId = UUID.randomUUID();
-        String token = service.issueToken(new AuthenticatedUser(userId, UserRole.STUDENT, campusId, "+2348012345678"));
+        String token = service.issueToken(new AuthenticatedUser(userId, UserRole.CUSTOMER, campusId, "+233241234567"));
 
         AuthenticatedUser parsed = service.parseAndVerify(token);
         assertThat(parsed.userId()).isEqualTo(userId);
-        assertThat(parsed.role()).isEqualTo(UserRole.STUDENT);
+        assertThat(parsed.role()).isEqualTo(UserRole.CUSTOMER);
         assertThat(parsed.universityId()).isEqualTo(campusId);
-        assertThat(parsed.phone()).isEqualTo("+2348012345678");
+        assertThat(parsed.phone()).isEqualTo("+233241234567");
     }
 
     @Test
@@ -39,7 +39,7 @@ class JwtTokenServiceTest {
         Instant issuedAt = Instant.parse("2026-11-25T03:00:00Z");
         JwtTokenService issuer = new JwtTokenService(
                 SECRET, 60, new ObjectMapper(), Clock.fixed(issuedAt, ZoneOffset.UTC));
-        String token = issuer.issueToken(new AuthenticatedUser(UUID.randomUUID(), UserRole.STUDENT, null, "+2348000"));
+        String token = issuer.issueToken(new AuthenticatedUser(UUID.randomUUID(), UserRole.CUSTOMER, null, "+233240000000"));
 
         String tampered = token.substring(0, token.length() - 2) + "xx";
         assertThatThrownBy(() -> issuer.parseAndVerify(tampered))

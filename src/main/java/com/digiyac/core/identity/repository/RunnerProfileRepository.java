@@ -9,9 +9,13 @@ import java.util.UUID;
 
 public interface RunnerProfileRepository extends JpaRepository<RunnerProfileEntity, UUID> {
 
-    boolean existsByUniversityIdAndMatricNumberIgnoreCase(UUID universityId, String matricNumber);
+    boolean existsByUniversityIdAndNationalIdNumberIgnoreCase(UUID universityId, String nationalIdNumber);
 
-    boolean existsByUniversityIdAndMatricNumberIgnoreCaseAndUserIdNot(UUID universityId, String matricNumber, UUID userId);
+    boolean existsByUniversityIdAndNationalIdNumberIgnoreCaseAndUserIdNot(
+            UUID universityId,
+            String nationalIdNumber,
+            UUID userId
+    );
 
     boolean existsByBankAccountHash(String bankAccountHash);
 

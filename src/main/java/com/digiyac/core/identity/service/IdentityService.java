@@ -12,7 +12,7 @@ import com.digiyac.core.identity.UserSummary;
 import com.digiyac.core.identity.dto.AuthTokenResponse;
 import com.digiyac.core.identity.dto.GuestCheckoutRequest;
 import com.digiyac.core.identity.dto.LoginRequest;
-import com.digiyac.core.identity.dto.RegisterStudentRequest;
+import com.digiyac.core.identity.dto.RegisterUserRequest;
 import com.digiyac.core.identity.dto.RunnerKycResponse;
 import com.digiyac.core.identity.dto.SubmitRunnerKycRequest;
 import com.digiyac.core.identity.entity.RunnerProfileEntity;
@@ -58,7 +58,7 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
     }
 
     @Transactional
-    public AuthTokenResponse registerStudent(RegisterStudentRequest request) {
+    public AuthTokenResponse registerCustomer(RegisterUserRequest request) {
         String phone = normalizePhone(request.phone());
         String email = normalizeEmail(request.email());
         String passwordHash = passwordEncoder.encode(request.password());
@@ -90,7 +90,7 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
                 phone,
                 email,
                 passwordHash,
-                UserRole.STUDENT,
+                UserRole.CUSTOMER,
                 AccountTier.STANDARD
         );
         UserEntity saved = userRepository.save(created);
@@ -135,7 +135,7 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
                 phone,
                 null,
                 null,
-                UserRole.STUDENT,
+                UserRole.CUSTOMER,
                 AccountTier.LIGHT
         );
         UserEntity saved = userRepository.save(guest);
@@ -150,9 +150,9 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
             throw DomainException.forbidden("Suspended users cannot apply as runners");
         }
         if (user.getAccountTier() == AccountTier.LIGHT) {
-            throw DomainException.forbidden("Complete standard student registration before applying as a runner");
+            throw DomainException.forbidden("Complete standard account registration before applying as a courier");
         }
-        String matric = request.matricNumber().trim().toUpperCase(Locale.ROOT);
+        String nationalId = request.nationalIdNumber().trim().toUpperCase(Locale.ROOT);
         String bankHash = sha256Hex(request.bankCode().trim() + ":" + request.accountNumber().trim());
 
         Optional<RunnerProfileEntity> existingOpt = runnerProfileRepository.findById(userId);
@@ -164,10 +164,10 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
             if (existing.getKycStatus() != RunnerKycStatus.REJECTED) {
                 throw DomainException.conflict("Runner KYC profile already submitted");
             }
-            if (runnerProfileRepository.existsByUniversityIdAndMatricNumberIgnoreCaseAndUserIdNot(
-                    request.universityId(), matric, userId
+            if (runnerProfileRepository.existsByUniversityIdAndNationalIdNumberIgnoreCaseAndUserIdNot(
+                    request.universityId(), nationalId, userId
             )) {
-                throw DomainException.conflict("Matric number is already registered on this campus");
+                throw DomainException.conflict("National ID is already registered in this service area");
             }
             if (runnerProfileRepository.existsByBankAccountHashAndUserIdNot(bankHash, userId)) {
                 throw DomainException.conflict("Bank account is already linked to another runner profile");
@@ -175,7 +175,7 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
 
             existing.resubmit(
                     request.universityId(),
-                    matric,
+                    nationalId,
                     bankHash,
                     request.idDocumentUrl().trim(),
                     request.liveSelfieUrl().trim(),
@@ -185,8 +185,8 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
             return RunnerKycResponse.from(runnerProfileRepository.save(existing));
         }
 
-        if (runnerProfileRepository.existsByUniversityIdAndMatricNumberIgnoreCase(request.universityId(), matric)) {
-            throw DomainException.conflict("Matric number is already registered on this campus");
+        if (runnerProfileRepository.existsByUniversityIdAndNationalIdNumberIgnoreCase(request.universityId(), nationalId)) {
+            throw DomainException.conflict("National ID is already registered in this service area");
         }
         if (runnerProfileRepository.existsByBankAccountHash(bankHash)) {
             throw DomainException.conflict("Bank account is already linked to another runner profile");
@@ -195,7 +195,7 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
         RunnerProfileEntity profile = new RunnerProfileEntity(
                 userId,
                 request.universityId(),
-                matric,
+                nationalId,
                 bankHash,
                 request.idDocumentUrl().trim(),
                 request.liveSelfieUrl().trim(),
@@ -327,10 +327,10 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
         return new AdminRunnerKycView(
                 profile.getUserId(),
                 profile.getUniversityId(),
-                user != null ? user.getFullName() : "Unknown Student",
+                user != null ? user.getFullName() : "Unknown Customer",
                 user != null ? user.getPhone() : "",
                 user != null ? user.getEmail() : null,
-                profile.getMatricNumber(),
+                profile.getNationalIdNumber(),
                 profile.getTransportMode(),
                 profile.getIdDocumentUrl(),
                 profile.getLiveSelfieUrl(),

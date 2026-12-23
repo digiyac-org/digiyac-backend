@@ -4,7 +4,7 @@ import com.digiyac.core.common.DomainException;
 import com.digiyac.core.identity.dto.AuthTokenResponse;
 import com.digiyac.core.identity.dto.GuestCheckoutRequest;
 import com.digiyac.core.identity.dto.LoginRequest;
-import com.digiyac.core.identity.dto.RegisterStudentRequest;
+import com.digiyac.core.identity.dto.RegisterUserRequest;
 import com.digiyac.core.identity.dto.SubmitRunnerKycRequest;
 import com.digiyac.core.identity.entity.RunnerProfileEntity;
 import com.digiyac.core.identity.entity.UserEntity;
@@ -75,9 +75,9 @@ class IdentityServiceTest {
                     }
                     case "findById" -> Optional.ofNullable(runners.get((UUID) args[0]));
                     case "existsById" -> runners.containsKey((UUID) args[0]);
-                    case "existsByUniversityIdAndMatricNumberIgnoreCase" -> runners.values().stream()
+                    case "existsByUniversityIdAndNationalIdNumberIgnoreCase" -> runners.values().stream()
                             .anyMatch(r -> r.getUniversityId().equals(args[0])
-                                    && r.getMatricNumber().equalsIgnoreCase((String) args[1]));
+                                    && r.getNationalIdNumber().equalsIgnoreCase((String) args[1]));
                     case "existsByBankAccountHash" -> runners.values().stream()
                             .anyMatch(r -> r.getBankAccountHash().equals(args[0]));
                     default -> throw new UnsupportedOperationException(method.getName());
@@ -95,64 +95,64 @@ class IdentityServiceTest {
     }
 
     @Test
-    void registerStudentUpgradesExistingLightGuestAccount() {
+    void registerCustomerUpgradesExistingLightGuestAccount() {
         UUID campusId = UUID.randomUUID();
         AuthTokenResponse guestSession = identityService.guestCheckoutAuth(
-                new GuestCheckoutRequest("Guest Sender", "+2348011112222", campusId));
+                new GuestCheckoutRequest("Guest Sender", "+233241112222", campusId));
         assertThat(guestSession.user().accountTier()).isEqualTo(AccountTier.LIGHT);
 
-        AuthTokenResponse upgraded = identityService.registerStudent(
-                new RegisterStudentRequest("Ada Lovelace", "+234 801 111 2222", "Ada@Uni.edu", "Password123!", campusId));
+        AuthTokenResponse upgraded = identityService.registerCustomer(
+                new RegisterUserRequest("Ama Mensah", "+233 24 111 2222", "Ama@Example.com", "Password123!", campusId));
 
         assertThat(upgraded.user().id()).isEqualTo(guestSession.user().id());
         assertThat(upgraded.user().accountTier()).isEqualTo(AccountTier.STANDARD);
-        assertThat(upgraded.user().email()).isEqualTo("ada@uni.edu");
+        assertThat(upgraded.user().email()).isEqualTo("ama@example.com");
         assertThat(upgraded.accessToken()).isNotBlank();
 
-        AuthTokenResponse loggedIn = identityService.login(new LoginRequest("ada@uni.edu", "Password123!"));
+        AuthTokenResponse loggedIn = identityService.login(new LoginRequest("ama@example.com", "Password123!"));
         assertThat(loggedIn.user().id()).isEqualTo(upgraded.user().id());
     }
 
     @Test
     void guestCheckoutBlocksHijackOfRegisteredStandardAccount() {
         UUID campusId = UUID.randomUUID();
-        identityService.registerStudent(
-                new RegisterStudentRequest("Ada", "+2348011112222", "ada@uni.edu", "Password123!", campusId));
+        identityService.registerCustomer(
+                new RegisterUserRequest("Ama", "+233241112222", "ama@example.com", "Password123!", campusId));
 
-        assertThatThrownBy(() -> identityService.guestCheckoutAuth(new GuestCheckoutRequest("Attacker", "+2348011112222", campusId)))
+        assertThatThrownBy(() -> identityService.guestCheckoutAuth(new GuestCheckoutRequest("Attacker", "+233241112222", campusId)))
                 .isInstanceOf(DomainException.class)
                 .hasMessageContaining("already registered");
     }
 
     @Test
-    void submitRunnerKycBlocksDuplicateMatricOrBankHash() {
+    void submitRunnerKycBlocksDuplicateNationalIdOrBankHash() {
         UUID campusId = UUID.randomUUID();
-        AuthTokenResponse r1 = identityService.registerStudent(
-                new RegisterStudentRequest("Tunde", "+2348022223333", "t@uni.edu", "Password123!", campusId));
-        AuthTokenResponse r2 = identityService.registerStudent(
-                new RegisterStudentRequest("Chidi", "+2348044445555", "c@uni.edu", "Password123!", campusId));
+        AuthTokenResponse r1 = identityService.registerCustomer(
+                new RegisterUserRequest("Kofi", "+233242223333", "k@example.com", "Password123!", campusId));
+        AuthTokenResponse r2 = identityService.registerCustomer(
+                new RegisterUserRequest("Yaw", "+233244445555", "y@example.com", "Password123!", campusId));
 
         identityService.submitRunnerKyc(r1.user().id(), new SubmitRunnerKycRequest(
-                campusId, "eng/2023/001", "058", "0123456789", "https://id1", "https://selfie1", "+2348099998888", TransportMode.BICYCLE));
+                campusId, "gha-123456789-0", "MTN", "0242223333", "https://id1", "https://selfie1", "+233249998888", TransportMode.BICYCLE));
 
         assertThatThrownBy(() -> identityService.submitRunnerKyc(r2.user().id(), new SubmitRunnerKycRequest(
-                campusId, "ENG/2023/001", "058", "9999999999", "https://id2", "https://selfie2", "+2348077776666", TransportMode.FOOT)))
+                campusId, "GHA-123456789-0", "MTN", "0249999999", "https://id2", "https://selfie2", "+233247776666", TransportMode.FOOT)))
                 .isInstanceOf(DomainException.class)
-                .hasMessageContaining("Matric number");
+                .hasMessageContaining("National ID");
 
         assertThatThrownBy(() -> identityService.submitRunnerKyc(r2.user().id(), new SubmitRunnerKycRequest(
-                campusId, "ENG/2023/099", "058", "0123456789", "https://id2", "https://selfie2", "+2348077776666", TransportMode.FOOT)))
+                campusId, "GHA-987654321-0", "MTN", "0242223333", "https://id2", "https://selfie2", "+233247776666", TransportMode.FOOT)))
                 .isInstanceOf(DomainException.class)
                 .hasMessageContaining("Bank account");
     }
 
     @Test
-    void verifyEligibleRunnerRequiresApprovedKycAndMatchingCampus() {
+    void verifyEligibleRunnerRequiresApprovedKycAndMatchingServiceArea() {
         UUID campusId = UUID.randomUUID();
-        AuthTokenResponse r1 = identityService.registerStudent(
-                new RegisterStudentRequest("Runner", "+2348033334444", "r@uni.edu", "Password123!", campusId));
+        AuthTokenResponse r1 = identityService.registerCustomer(
+                new RegisterUserRequest("Runner", "+233243334444", "r@example.com", "Password123!", campusId));
         identityService.submitRunnerKyc(r1.user().id(), new SubmitRunnerKycRequest(
-                campusId, "SCI/22/09", "058", "1112223334", "https://id", "https://selfie", "+234800", TransportMode.FOOT));
+                campusId, "GHA-555555555-1", "MTN", "0243334444", "https://id", "https://selfie", "+233240000000", TransportMode.FOOT));
 
         assertThatThrownBy(() -> identityService.verifyEligibleRunner(r1.user().id(), campusId))
                 .isInstanceOf(DomainException.class)

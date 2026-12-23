@@ -10,7 +10,7 @@ public record AdminRunnerKycView(
         String fullName,
         String phone,
         String email,
-        String matricNumber,
+        String nationalIdNumber,
         TransportMode transportMode,
         String idDocumentUrl,
         String liveSelfieUrl,

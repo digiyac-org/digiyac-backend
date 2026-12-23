@@ -7,7 +7,7 @@ import jakarta.validation.constraints.Size;
 
 import java.util.UUID;
 
-public record RegisterStudentRequest(
+public record RegisterUserRequest(
         @NotBlank String fullName,
         @NotBlank String phone,
         @NotBlank @Email String email,
