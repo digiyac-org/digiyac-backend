@@ -47,6 +47,7 @@ public class SecurityConfig {
                 )
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(HttpMethod.GET, "/api/v1/campuses", "/api/v1/campuses/**").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/api/v1/corridor/trips").permitAll()
                         .requestMatchers(
                                 "/api/v1/system/ping",
                                 "/api/v1/auth/register",

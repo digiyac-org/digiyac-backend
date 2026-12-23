@@ -1,7 +1,9 @@
 package com.digiyac.core.delivery.entity;
 
 import com.digiyac.core.common.DomainException;
+import com.digiyac.core.delivery.FulfillmentMode;
 import com.digiyac.core.delivery.OrderStatus;
+import com.digiyac.core.delivery.ParcelSize;
 import com.digiyac.core.delivery.PaymentMode;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -123,6 +125,17 @@ public class DeliveryOrderEntity {
 
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "fulfillment_mode", nullable = false, length = 24)
+    private FulfillmentMode fulfillmentMode = FulfillmentMode.ON_DEMAND;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "parcel_size", length = 24)
+    private ParcelSize parcelSize;
+
+    @Column(name = "traveler_trip_id")
+    private UUID travelerTripId;
 
     @Version
     @Column(name = "version", nullable = false)
@@ -268,6 +281,18 @@ public class DeliveryOrderEntity {
         this.cancelledAt = now;
         this.updatedAt = now;
     }
+
+    public void attachCorridorTrip(UUID travelerTripId, ParcelSize parcelSize, UUID travelerUserId) {
+        this.fulfillmentMode = FulfillmentMode.CORRIDOR_TRIP;
+        this.travelerTripId = travelerTripId;
+        this.parcelSize = parcelSize;
+        this.runnerId = travelerUserId;
+        this.updatedAt = Instant.now();
+    }
+
+    public FulfillmentMode getFulfillmentMode() { return fulfillmentMode; }
+    public ParcelSize getParcelSize() { return parcelSize; }
+    public UUID getTravelerTripId() { return travelerTripId; }
 
     public UUID getId() { return id; }
     public void setIdForTest(UUID id) { this.id = id; }
