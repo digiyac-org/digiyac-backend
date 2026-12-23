@@ -13,6 +13,8 @@ import com.digiyac.core.dispatch.dto.RunnerPresenceResponse;
 import com.digiyac.core.geo.NearbyRunner;
 import com.digiyac.core.geo.RunnerPresencePort;
 import com.digiyac.core.identity.IdentityFacade;
+import com.digiyac.core.identity.RunnerEligibility;
+import com.digiyac.core.identity.TransportMode;
 import com.digiyac.core.wallet.WalletFacade;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -34,7 +36,9 @@ import java.util.concurrent.ConcurrentHashMap;
 public class DispatchService {
 
     private static final String DEFAULT_CURRENCY = "GHS";
-    private static final double DEFAULT_SEARCH_RADIUS_METERS = 5_000.0;
+    private static final double DEFAULT_SEARCH_RADIUS_METERS = 15_000.0;
+    private static final double FOOT_MAX_ROUTE_METERS = 1_500.0;
+    private static final double BICYCLE_MAX_ROUTE_METERS = 4_000.0;
     private static final int CANDIDATE_POOL_LIMIT = 15;
     private static final int WAVE_SIZE = 3;
     private static final long OFFER_TTL_SECONDS = 20L;
@@ -206,6 +210,9 @@ public class DispatchService {
                     && walletFacade.isCourierBlockedFromCashOrders(candidate.runnerId(), DEFAULT_CURRENCY)) {
                 continue;
             }
+            if (!isRunnerTransportEligible(candidate.runnerId(), event.universityId(), event.routeDistanceMeters())) {
+                continue;
+            }
 
             DispatchOfferResponse offer = new DispatchOfferResponse(
                     UUID.randomUUID(),
@@ -257,6 +264,25 @@ public class DispatchService {
         if (orderEvent != null) {
             dispatchWave(orderEvent);
         }
+    }
+
+    private boolean isRunnerTransportEligible(UUID runnerId, UUID universityId, double routeDistanceMeters) {
+        try {
+            RunnerEligibility eligibility = identityFacade.verifyEligibleRunner(runnerId, universityId);
+            return isTransportModeAllowed(eligibility.transportMode(), routeDistanceMeters);
+        } catch (DomainException ex) {
+            return false;
+        }
+    }
+
+    public static boolean isTransportModeAllowed(TransportMode mode, double routeDistanceMeters) {
+        if (routeDistanceMeters <= FOOT_MAX_ROUTE_METERS) {
+            return true;
+        }
+        if (routeDistanceMeters <= BICYCLE_MAX_ROUTE_METERS) {
+            return mode != TransportMode.FOOT;
+        }
+        return mode == TransportMode.SCOOTER || mode == TransportMode.BIKE;
     }
 
     private void clearOrder(UUID orderId) {

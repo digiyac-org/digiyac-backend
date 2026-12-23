@@ -17,6 +17,7 @@ Spring Boot 3.4 / Java 21 modular monolith for campus point-to-point delivery an
 | `Money` | Immutable value object strictly in integer minor units (`long amountMinor`, 3-letter ISO `currency`, default `GHS`) with basis-point (`commissionBps`, `/10_000`) math. | `CurrencyAmount`, `DecimalPrice`, `FloatFee` | `src/main/java/com/digiyac/core/common/Money.java` |
 | `CommissionCalculator` | Pure domain calculator splitting `deliveryFee` by `commissionBps` into platform revenue and runner credit/debit, flagging `cashLocked` when balance <= `-debtLimit`. | `PayoutSplitter`, `FeeEngine`, `RoyaltyCalc` | `src/main/java/com/digiyac/core/wallet/CommissionCalculator.java` |
 | `University` / `CampusLandmark` | Multi-tenant campus config (`slug`, `currency`, `base_fee_minor`, `commission_bps`, `debt_limit_minor`, `surge_multiplier`) and PostGIS `GEOGRAPHY(Point, 4326)` landmarks. | `Tenant`, `StoreLocation`, `Hub` | `src/main/resources/db/migration/V1__baseline_schema.sql`, `src/main/resources/db/migration/V5__ghana_default_campus_and_currency.sql` |
+| `FulfillmentMode` / `TravelerTrip` | Planned dual delivery model (see `docs/adr/0001-tapered-pricing-and-corridor-crowdshipping.md`): `ON_DEMAND` (tapered campus/metro pricing + transport-mode filter) vs `CORRIDOR_TRIP` (inter-city on-route traveler schedule, `ESCROW`-only, `ParcelSize` bands). | `RideShare`, `BusCargo`, `CarpoolJob` | `docs/adr/0001-tapered-pricing-and-corridor-crowdshipping.md`, `docs/specs/2026-12-23-city-and-corridor-wayfinder.md` |
 
 ## 2. Strategic Module Boundaries
 

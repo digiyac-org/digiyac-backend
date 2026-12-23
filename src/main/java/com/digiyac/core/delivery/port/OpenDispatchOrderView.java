@@ -18,6 +18,7 @@ public record OpenDispatchOrderView(
         String packageDescription,
         double pickupLat,
         double pickupLng,
+        double routeDistanceMeters,
         PaymentMode paymentMode,
         long deliveryFeeMinor
 ) {
@@ -32,6 +33,7 @@ public record OpenDispatchOrderView(
                 packageDescription,
                 pickupLat,
                 pickupLng,
+                routeDistanceMeters,
                 paymentMode,
                 deliveryFeeMinor
         );
