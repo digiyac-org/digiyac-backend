@@ -75,7 +75,7 @@ class DeliveryServiceTest {
         IdentityFacade identityFacade = new IdentityFacade() {
             @Override
             public UserSummary requireActiveUser(UUID userId) {
-                return new UserSummary(userId, campusId, "Student", "+234800", "s@uni.edu", UserRole.STUDENT, AccountTier.STANDARD, false);
+                return new UserSummary(userId, campusId, "Customer", "+233240000000", "c@example.com", UserRole.CUSTOMER, AccountTier.STANDARD, false);
             }
 
             @Override

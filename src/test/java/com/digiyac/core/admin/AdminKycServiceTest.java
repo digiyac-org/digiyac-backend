@@ -7,7 +7,7 @@ import com.digiyac.core.identity.TransportMode;
 import com.digiyac.core.identity.UserRole;
 import com.digiyac.core.identity.dto.AuthTokenResponse;
 import com.digiyac.core.identity.dto.LoginRequest;
-import com.digiyac.core.identity.dto.RegisterStudentRequest;
+import com.digiyac.core.identity.dto.RegisterUserRequest;
 import com.digiyac.core.identity.dto.SubmitRunnerKycRequest;
 import com.digiyac.core.identity.entity.RunnerProfileEntity;
 import com.digiyac.core.identity.entity.UserEntity;
@@ -87,12 +87,12 @@ class AdminKycServiceTest {
                     }
                     case "findById" -> Optional.ofNullable(profiles.get((UUID) args[0]));
                     case "existsById" -> profiles.containsKey((UUID) args[0]);
-                    case "existsByUniversityIdAndMatricNumberIgnoreCase" -> profiles.values().stream()
+                    case "existsByUniversityIdAndNationalIdNumberIgnoreCase" -> profiles.values().stream()
                             .anyMatch(p -> p.getUniversityId().equals(args[0])
-                                    && p.getMatricNumber().equalsIgnoreCase((String) args[1]));
-                    case "existsByUniversityIdAndMatricNumberIgnoreCaseAndUserIdNot" -> profiles.values().stream()
+                                    && p.getNationalIdNumber().equalsIgnoreCase((String) args[1]));
+                    case "existsByUniversityIdAndNationalIdNumberIgnoreCaseAndUserIdNot" -> profiles.values().stream()
                             .anyMatch(p -> p.getUniversityId().equals(args[0])
-                                    && p.getMatricNumber().equalsIgnoreCase((String) args[1])
+                                    && p.getNationalIdNumber().equalsIgnoreCase((String) args[1])
                                     && !p.getUserId().equals(args[2]));
                     case "existsByBankAccountHash" -> profiles.values().stream()
                             .anyMatch(p -> p.getBankAccountHash().equals(args[0]));
@@ -119,11 +119,11 @@ class AdminKycServiceTest {
     }
 
     @Test
-    void approvingCourierKycPromotesStudentToRunnerAndUnlocksEligibility() {
-        AuthTokenResponse student = identityService.registerStudent(new RegisterStudentRequest(
-                "Kofi Mensah", "+233241234567", "kofi@ttu.edu.gh", "Secret123!", ttuId
+    void approvingCourierKycPromotesCustomerToRunnerAndUnlocksEligibility() {
+        AuthTokenResponse customer = identityService.registerCustomer(new RegisterUserRequest(
+                "Kofi Mensah", "+233241234567", "kofi@example.com", "Secret123!", ttuId
         ));
-        UUID userId = student.user().id();
+        UUID userId = customer.user().id();
 
         identityService.submitRunnerKyc(userId, new SubmitRunnerKycRequest(
                 ttuId, "0721000123", "MTN", "0241234567",
@@ -144,10 +144,10 @@ class AdminKycServiceTest {
 
     @Test
     void rejectingOrSuspendingCourierBlocksEligibilityAndMissingProfileThrowsNotFound() {
-        AuthTokenResponse student = identityService.registerStudent(new RegisterStudentRequest(
-                "Ama Boateng", "+233240000111", "ama@ttu.edu.gh", "Secret123!", ttuId
+        AuthTokenResponse customer = identityService.registerCustomer(new RegisterUserRequest(
+                "Ama Boateng", "+233240000111", "ama@example.com", "Secret123!", ttuId
         ));
-        UUID userId = student.user().id();
+        UUID userId = customer.user().id();
 
         identityService.submitRunnerKyc(userId, new SubmitRunnerKycRequest(
                 ttuId, "0721000456", "GCB", "1029384756",
@@ -180,10 +180,10 @@ class AdminKycServiceTest {
 
     @Test
     void rejectedCourierCanResubmitIntoQueueButSuspendedCannot() {
-        AuthTokenResponse student = identityService.registerStudent(new RegisterStudentRequest(
-                "Kwame Owusu", "+233240000222", "kwame@ttu.edu.gh", "Secret123!", ttuId
+        AuthTokenResponse customer = identityService.registerCustomer(new RegisterUserRequest(
+                "Kwame Owusu", "+233240000222", "kwame@example.com", "Secret123!", ttuId
         ));
-        UUID userId = student.user().id();
+        UUID userId = customer.user().id();
 
         identityService.submitRunnerKyc(userId, new SubmitRunnerKycRequest(
                 ttuId, "0721000789", "MTN", "0240000222",

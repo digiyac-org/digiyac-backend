@@ -308,6 +308,12 @@ public class DeliveryService implements DeliveryDispatchPort {
                 order.getPackageDescription(),
                 order.getPickupLat(),
                 order.getPickupLng(),
+                GeoDistance.distanceMeters(
+                        order.getPickupLat(),
+                        order.getPickupLng(),
+                        order.getDropoffLat(),
+                        order.getDropoffLng()
+                ),
                 order.getPaymentMode(),
                 order.getDeliveryFeeMinor()
         );

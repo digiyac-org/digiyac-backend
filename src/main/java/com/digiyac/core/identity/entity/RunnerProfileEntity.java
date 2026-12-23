@@ -24,8 +24,8 @@ public class RunnerProfileEntity {
     @Column(name = "university_id", nullable = false)
     private UUID universityId;
 
-    @Column(name = "matric_number", nullable = false, length = 64)
-    private String matricNumber;
+    @Column(name = "national_id_number", nullable = false, length = 64)
+    private String nationalIdNumber;
 
     @Column(name = "bank_account_hash", nullable = false, unique = true, length = 128)
     private String bankAccountHash;
@@ -65,7 +65,7 @@ public class RunnerProfileEntity {
     public RunnerProfileEntity(
             UUID userId,
             UUID universityId,
-            String matricNumber,
+            String nationalIdNumber,
             String bankAccountHash,
             String idDocumentUrl,
             String liveSelfieUrl,
@@ -74,7 +74,7 @@ public class RunnerProfileEntity {
     ) {
         this.userId = userId;
         this.universityId = universityId;
-        this.matricNumber = matricNumber;
+        this.nationalIdNumber = nationalIdNumber;
         this.bankAccountHash = bankAccountHash;
         this.idDocumentUrl = idDocumentUrl;
         this.liveSelfieUrl = liveSelfieUrl;
@@ -89,7 +89,7 @@ public class RunnerProfileEntity {
 
     public UUID getUserId() { return userId; }
     public UUID getUniversityId() { return universityId; }
-    public String getMatricNumber() { return matricNumber; }
+    public String getNationalIdNumber() { return nationalIdNumber; }
     public String getBankAccountHash() { return bankAccountHash; }
     public String getIdDocumentUrl() { return idDocumentUrl; }
     public String getLiveSelfieUrl() { return liveSelfieUrl; }
@@ -104,7 +104,7 @@ public class RunnerProfileEntity {
     }
     public void resubmit(
             UUID universityId,
-            String matricNumber,
+            String nationalIdNumber,
             String bankAccountHash,
             String idDocumentUrl,
             String liveSelfieUrl,
@@ -112,7 +112,7 @@ public class RunnerProfileEntity {
             TransportMode transportMode
     ) {
         this.universityId = universityId;
-        this.matricNumber = matricNumber;
+        this.nationalIdNumber = nationalIdNumber;
         this.bankAccountHash = bankAccountHash;
         this.idDocumentUrl = idDocumentUrl;
         this.liveSelfieUrl = liveSelfieUrl;

@@ -14,6 +14,7 @@ public record OrderReadyForDispatchEvent(
         String packageDescription,
         double pickupLat,
         double pickupLng,
+        double routeDistanceMeters,
         PaymentMode paymentMode,
         long deliveryFeeMinor
 ) {

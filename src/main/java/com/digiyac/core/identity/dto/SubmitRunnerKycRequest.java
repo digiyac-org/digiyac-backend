@@ -8,7 +8,7 @@ import java.util.UUID;
 
 public record SubmitRunnerKycRequest(
         @NotNull UUID universityId,
-        @NotBlank String matricNumber,
+        @NotBlank String nationalIdNumber,
         @NotBlank String bankCode,
         @NotBlank String accountNumber,
         @NotBlank String idDocumentUrl,
