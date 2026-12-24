@@ -41,7 +41,7 @@ public class UserEntity {
 
     @Enumerated(EnumType.STRING)
     @Column(name = "role", nullable = false, length = 32)
-    private UserRole role = UserRole.STUDENT;
+    private UserRole role = UserRole.CUSTOMER;
 
     @Enumerated(EnumType.STRING)
     @Column(name = "account_tier", nullable = false, length = 32)
@@ -82,6 +82,12 @@ public class UserEntity {
         this.email = email;
         this.passwordHash = passwordHash;
         this.accountTier = AccountTier.STANDARD;
+    }
+
+    public void promoteToRunner() {
+        if (this.role == UserRole.CUSTOMER) {
+            this.role = UserRole.RUNNER;
+        }
     }
 
     public UUID getId() { return id; }

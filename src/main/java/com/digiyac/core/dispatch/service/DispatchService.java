@@ -1,280 +1,298 @@
 package com.digiyac.core.dispatch.service;
 
 import com.digiyac.core.common.DomainException;
-import com.digiyac.core.delivery.OrderStatus;
 import com.digiyac.core.delivery.PaymentMode;
-import com.digiyac.core.delivery.entity.DeliveryOrderEntity;
+import com.digiyac.core.delivery.event.OrderAssignedEvent;
+import com.digiyac.core.delivery.event.OrderCancelledEvent;
 import com.digiyac.core.delivery.event.OrderReadyForDispatchEvent;
-import com.digiyac.core.delivery.repository.DeliveryOrderRepository;
-import com.digiyac.core.dispatch.CourierAvailability;
-import com.digiyac.core.dispatch.OfferStatus;
+import com.digiyac.core.delivery.port.DeliveryDispatchPort;
+import com.digiyac.core.delivery.port.OpenDispatchOrderView;
 import com.digiyac.core.dispatch.dto.DispatchOfferResponse;
-import com.digiyac.core.dispatch.entity.DispatchAttemptEntity;
-import com.digiyac.core.dispatch.entity.DispatchEventEntity;
-import com.digiyac.core.dispatch.entity.DispatchOfferEntity;
-import com.digiyac.core.dispatch.repository.DispatchAttemptRepository;
-import com.digiyac.core.dispatch.repository.DispatchEventRepository;
-import com.digiyac.core.dispatch.repository.DispatchOfferRepository;
-import com.digiyac.core.geo.CourierLocationService;
-import com.digiyac.core.geo.NearbyCourierService;
+import com.digiyac.core.dispatch.dto.RunnerPresenceRequest;
+import com.digiyac.core.dispatch.dto.RunnerPresenceResponse;
+import com.digiyac.core.geo.NearbyRunner;
+import com.digiyac.core.geo.RunnerPresencePort;
 import com.digiyac.core.identity.IdentityFacade;
+import com.digiyac.core.identity.RunnerEligibility;
+import com.digiyac.core.identity.TransportMode;
+import com.digiyac.core.wallet.WalletFacade;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.event.TransactionPhase;
-import org.springframework.transaction.event.TransactionalEventListener;
 
+import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 @Service
 public class DispatchService {
 
-    private final DeliveryOrderRepository deliveryOrderRepository;
-    private final DispatchAttemptRepository attemptRepository;
-    private final DispatchOfferRepository offerRepository;
-    private final DispatchEventRepository eventRepository;
-    private final NearbyCourierService nearbyCourierService;
-    private final CourierLocationService courierLocationService;
+    private static final String DEFAULT_CURRENCY = "GHS";
+    private static final double DEFAULT_SEARCH_RADIUS_METERS = 15_000.0;
+    private static final double FOOT_MAX_ROUTE_METERS = 1_500.0;
+    private static final double BICYCLE_MAX_ROUTE_METERS = 4_000.0;
+    private static final int CANDIDATE_POOL_LIMIT = 15;
+    private static final int WAVE_SIZE = 3;
+    private static final long OFFER_TTL_SECONDS = 20L;
+
     private final IdentityFacade identityFacade;
-    private final double initialRadiusMeters;
-    private final double radiusExpansionMeters;
-    private final double maxRadiusMeters;
-    private final int couriersPerWave;
-    private final int maxAttempts;
-    private final long offerWindowSeconds;
+    private final WalletFacade walletFacade;
+    private final RunnerPresencePort runnerPresencePort;
+    private final DeliveryDispatchPort deliveryDispatchPort;
+    private final DispatchOfferPublisher offerPublisher;
+    private final long heartbeatTtlSeconds;
+    private final Clock clock;
+
+    private final Map<UUID, DispatchOfferResponse> activeOffersById = new ConcurrentHashMap<>();
+    private final Map<UUID, OrderReadyForDispatchEvent> openOrdersById = new ConcurrentHashMap<>();
+    private final Map<UUID, Set<UUID>> declinedRunnersByOrderId = new ConcurrentHashMap<>();
+
+    @Autowired
+    public DispatchService(
+            IdentityFacade identityFacade,
+            WalletFacade walletFacade,
+            RunnerPresencePort runnerPresencePort,
+            DeliveryDispatchPort deliveryDispatchPort,
+            DispatchOfferPublisher offerPublisher,
+            @Value("${digiyac.dispatch.heartbeat-ttl-seconds:90}") long heartbeatTtlSeconds
+    ) {
+        this(
+                identityFacade,
+                walletFacade,
+                runnerPresencePort,
+                deliveryDispatchPort,
+                offerPublisher,
+                heartbeatTtlSeconds,
+                Clock.systemUTC()
+        );
+    }
 
     public DispatchService(
-            DeliveryOrderRepository deliveryOrderRepository,
-            DispatchAttemptRepository attemptRepository,
-            DispatchOfferRepository offerRepository,
-            DispatchEventRepository eventRepository,
-            NearbyCourierService nearbyCourierService,
-            CourierLocationService courierLocationService,
             IdentityFacade identityFacade,
-            @Value("${digiyac.dispatch.initial-radius-meters:3000}") double initialRadiusMeters,
-            @Value("${digiyac.dispatch.radius-expansion-meters:3000}") double radiusExpansionMeters,
-            @Value("${digiyac.dispatch.max-radius-meters:15000}") double maxRadiusMeters,
-            @Value("${digiyac.dispatch.couriers-per-wave:3}") int couriersPerWave,
-            @Value("${digiyac.dispatch.max-attempts:5}") int maxAttempts,
-            @Value("${digiyac.dispatch.offer-window-seconds:20}") long offerWindowSeconds
+            WalletFacade walletFacade,
+            RunnerPresencePort runnerPresencePort,
+            DeliveryDispatchPort deliveryDispatchPort,
+            DispatchOfferPublisher offerPublisher,
+            long heartbeatTtlSeconds,
+            Clock clock
     ) {
-        this.deliveryOrderRepository = deliveryOrderRepository;
-        this.attemptRepository = attemptRepository;
-        this.offerRepository = offerRepository;
-        this.eventRepository = eventRepository;
-        this.nearbyCourierService = nearbyCourierService;
-        this.courierLocationService = courierLocationService;
         this.identityFacade = identityFacade;
-        this.initialRadiusMeters = initialRadiusMeters;
-        this.radiusExpansionMeters = radiusExpansionMeters;
-        this.maxRadiusMeters = maxRadiusMeters;
-        this.couriersPerWave = couriersPerWave;
-        this.maxAttempts = maxAttempts;
-        this.offerWindowSeconds = offerWindowSeconds;
+        this.walletFacade = walletFacade;
+        this.runnerPresencePort = runnerPresencePort;
+        this.deliveryDispatchPort = deliveryDispatchPort;
+        this.offerPublisher = offerPublisher;
+        this.heartbeatTtlSeconds = Math.max(15L, heartbeatTtlSeconds);
+        this.clock = clock;
     }
 
-    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
-    public void onDeliveryReady(OrderReadyForDispatchEvent event) {
-        dispatchDelivery(event.orderId());
+    public RunnerPresenceResponse getPresence(UUID runnerId, UUID universityId) {
+        boolean online = runnerPresencePort.isOnline(runnerId);
+        boolean cashBlocked = walletFacade.isCourierBlockedFromCashOrders(runnerId, DEFAULT_CURRENCY);
+        return new RunnerPresenceResponse(
+                runnerId,
+                universityId,
+                online,
+                cashBlocked,
+                online ? clock.instant().plusSeconds(heartbeatTtlSeconds) : null
+        );
     }
 
-    @Transactional
-    public void dispatchDelivery(UUID deliveryId) {
-        DeliveryOrderEntity delivery = deliveryOrderRepository.findByIdForUpdate(deliveryId)
-                .orElseThrow(() -> DomainException.notFound("Delivery order not found"));
-        if (delivery.getStatus() != OrderStatus.SEARCHING_RUNNER) {
-            eventRepository.save(new DispatchEventEntity(
-                    deliveryId, null, null, "DISPATCH_CANCELLED",
-                    "Delivery is no longer searching for a courier"));
-            return;
-        }
-
-        int nextAttemptNumber = attemptRepository.findByDeliveryIdOrderByAttemptNumberDesc(deliveryId)
-                .stream().findFirst()
-                .map(attempt -> attempt.getAttemptNumber() + 1)
-                .orElse(1);
-        if (nextAttemptNumber > maxAttempts) {
-            eventRepository.save(new DispatchEventEntity(
-                    deliveryId, null, null, "DISPATCH_EXHAUSTED",
-                    "Maximum dispatch attempts reached"));
-            return;
-        }
-
-        double radius = Math.min(
-                initialRadiusMeters + (radiusExpansionMeters * (nextAttemptNumber - 1)),
-                maxRadiusMeters
+    public RunnerPresenceResponse goOnline(UUID runnerId, RunnerPresenceRequest request) {
+        identityFacade.verifyEligibleRunner(runnerId, request.universityId());
+        runnerPresencePort.markOnline(request.universityId(), runnerId, request.lat(), request.lng());
+        boolean cashBlocked = walletFacade.isCourierBlockedFromCashOrders(runnerId, DEFAULT_CURRENCY);
+        dispatchSearchingOrdersForUniversity(request.universityId());
+        return new RunnerPresenceResponse(
+                runnerId,
+                request.universityId(),
+                true,
+                cashBlocked,
+                clock.instant().plusSeconds(heartbeatTtlSeconds)
         );
-        int waveNumber = (nextAttemptNumber - 1) / Math.max(1, couriersPerWave) + 1;
+    }
 
-        DispatchAttemptEntity attempt = new DispatchAttemptEntity(
-                deliveryId, waveNumber, nextAttemptNumber, radius);
-        DispatchAttemptEntity savedAttempt = attemptRepository.save(attempt);
+    public RunnerPresenceResponse heartbeat(UUID runnerId, RunnerPresenceRequest request) {
+        return goOnline(runnerId, request);
+    }
 
-        List<UUID> candidates = nearbyCourierService.findEligible(
-                delivery.getUniversityId(),
-                delivery.getPickupLat(),
-                delivery.getPickupLng(),
-                radius,
-                delivery.getPaymentMode(),
-                delivery.getCurrency()
+    public RunnerPresenceResponse goOffline(UUID runnerId, UUID universityId) {
+        runnerPresencePort.markOffline(universityId, runnerId);
+        activeOffersById.values().removeIf(offer -> offer.runnerId().equals(runnerId));
+        return new RunnerPresenceResponse(runnerId, universityId, false, false, null);
+    }
+
+    @EventListener
+    public void onOrderReadyForDispatch(OrderReadyForDispatchEvent event) {
+        openOrdersById.put(event.orderId(), event);
+        declinedRunnersByOrderId.putIfAbsent(event.orderId(), ConcurrentHashMap.newKeySet());
+        dispatchWave(event);
+    }
+
+    @EventListener
+    public void onOrderAssigned(OrderAssignedEvent event) {
+        clearOrder(event.orderId());
+    }
+
+    @EventListener
+    public void onOrderCancelled(OrderCancelledEvent event) {
+        clearOrder(event.orderId());
+    }
+
+    @Scheduled(fixedDelayString = "${digiyac.dispatch.wave-sweep-ms:10000}")
+    public void sweepOpenOrders() {
+        purgeExpiredOffers();
+        List<OpenDispatchOrderView> searching = deliveryDispatchPort.findAllSearchingOrders();
+        for (OpenDispatchOrderView openOrder : searching) {
+            OrderReadyForDispatchEvent event = openOrder.toDispatchEvent();
+            openOrdersById.put(event.orderId(), event);
+            dispatchWave(event);
+        }
+    }
+
+    public void dispatchSearchingOrdersForUniversity(UUID universityId) {
+        purgeExpiredOffers();
+        List<OpenDispatchOrderView> searching = deliveryDispatchPort.findSearchingOrdersByUniversity(universityId);
+        for (OpenDispatchOrderView openOrder : searching) {
+            OrderReadyForDispatchEvent event = openOrder.toDispatchEvent();
+            openOrdersById.put(event.orderId(), event);
+            dispatchWave(event);
+        }
+    }
+
+    public List<DispatchOfferResponse> dispatchWave(OrderReadyForDispatchEvent event) {
+        purgeExpiredOffers();
+
+        Set<UUID> declined = declinedRunnersByOrderId.computeIfAbsent(
+                event.orderId(),
+                ignored -> ConcurrentHashMap.newKeySet()
         );
+        Set<UUID> alreadyOffered = ConcurrentHashMap.newKeySet();
+        activeOffersById.values().stream()
+                .filter(offer -> offer.orderId().equals(event.orderId()))
+                .map(DispatchOfferResponse::runnerId)
+                .forEach(alreadyOffered::add);
 
-        if (candidates.isEmpty()) {
-            savedAttempt.complete("No eligible courier found; retry may expand radius");
-            attemptRepository.save(savedAttempt);
-            eventRepository.save(new DispatchEventEntity(
-                    deliveryId, null, null, "DISPATCH_NO_CANDIDATES",
-                    "No eligible couriers within " + (long) radius + " metres"));
-            return;
+        int remainingSlots = WAVE_SIZE - alreadyOffered.size();
+        if (remainingSlots <= 0) {
+            return List.of();
         }
 
-        int created = 0;
-        for (UUID courierId : candidates.stream().limit(couriersPerWave).toList()) {
-            if (offerRepository.existsByDeliveryIdAndCourierIdAndStatus(
-                    deliveryId, courierId, OfferStatus.PENDING)) {
+        List<NearbyRunner> nearby = runnerPresencePort.findNearbyOnlineRunners(
+                event.universityId(),
+                event.pickupLat(),
+                event.pickupLng(),
+                DEFAULT_SEARCH_RADIUS_METERS,
+                CANDIDATE_POOL_LIMIT
+        );
+
+        Instant expiresAt = clock.instant().plusSeconds(OFFER_TTL_SECONDS);
+        List<DispatchOfferResponse> wave = new ArrayList<>();
+
+        for (NearbyRunner candidate : nearby) {
+            if (wave.size() >= remainingSlots) {
+                break;
+            }
+            if (candidate.runnerId().equals(event.requesterId())) {
                 continue;
             }
-            DispatchOfferEntity offer = new DispatchOfferEntity(
-                    deliveryId,
-                    courierId,
-                    savedAttempt.getId(),
-                    waveNumber,
-                    nextAttemptNumber,
-                    Instant.now().plusSeconds(offerWindowSeconds)
+            if (declined.contains(candidate.runnerId()) || alreadyOffered.contains(candidate.runnerId())) {
+                continue;
+            }
+            if (event.paymentMode() == PaymentMode.PAY_ON_DELIVERY
+                    && walletFacade.isCourierBlockedFromCashOrders(candidate.runnerId(), DEFAULT_CURRENCY)) {
+                continue;
+            }
+            if (!isRunnerTransportEligible(candidate.runnerId(), event.universityId(), event.routeDistanceMeters())) {
+                continue;
+            }
+
+            DispatchOfferResponse offer = new DispatchOfferResponse(
+                    UUID.randomUUID(),
+                    event.orderId(),
+                    event.trackingCode(),
+                    event.universityId(),
+                    candidate.runnerId(),
+                    event.pickupLabel(),
+                    event.dropoffLabel(),
+                    event.packageDescription(),
+                    event.pickupLat(),
+                    event.pickupLng(),
+                    event.paymentMode(),
+                    event.deliveryFeeMinor(),
+                    Math.round(candidate.distanceMeters()),
+                    expiresAt
             );
-            DispatchOfferEntity saved = offerRepository.save(offer);
-            eventRepository.save(new DispatchEventEntity(
-                    deliveryId, courierId, saved.getId(), "OFFER_CREATED",
-                    "Dispatch wave " + waveNumber));
-            created++;
+            activeOffersById.put(offer.offerId(), offer);
+            offerPublisher.pushOffer(candidate.runnerId(), offer);
+            wave.add(offer);
         }
-        savedAttempt.complete(created == 0 ? "No new offers created" : "Offers created");
-        attemptRepository.save(savedAttempt);
+
+        return wave;
     }
 
-    public List<DispatchOfferResponse> listOffers(UUID courierId) {
-        return offerRepository.findByCourierIdOrderByCreatedAtDesc(courierId).stream()
-                .map(DispatchOfferResponse::from)
+    public List<DispatchOfferResponse> listActiveOffersForRunner(UUID runnerId) {
+        purgeExpiredOffers();
+        return activeOffersById.values().stream()
+                .filter(offer -> offer.runnerId().equals(runnerId))
+                .sorted(Comparator.comparing(DispatchOfferResponse::expiresAt))
                 .toList();
     }
 
-    public DispatchOfferResponse getOffer(UUID courierId, UUID offerId) {
-        DispatchOfferEntity offer = offerRepository.findById(offerId)
-                .orElseThrow(() -> DomainException.notFound("Dispatch offer not found"));
-        if (!offer.getCourierId().equals(courierId)) {
-            throw DomainException.forbidden("This dispatch offer belongs to another courier");
+    public void declineOffer(UUID offerId, UUID runnerId) {
+        DispatchOfferResponse offer = activeOffersById.get(offerId);
+        if (offer == null) {
+            throw DomainException.notFound("Dispatch offer not found or expired");
         }
-        return DispatchOfferResponse.from(offer);
+        if (!offer.runnerId().equals(runnerId)) {
+            throw DomainException.forbidden("Cannot decline another courier's offer");
+        }
+
+        activeOffersById.remove(offerId);
+        declinedRunnersByOrderId
+                .computeIfAbsent(offer.orderId(), ignored -> ConcurrentHashMap.newKeySet())
+                .add(runnerId);
+
+        OrderReadyForDispatchEvent orderEvent = openOrdersById.get(offer.orderId());
+        if (orderEvent != null) {
+            dispatchWave(orderEvent);
+        }
     }
 
-    @Transactional
-    public DispatchOfferResponse rejectOffer(UUID courierId, UUID offerId) {
-        DispatchOfferEntity offer = offerRepository.findByIdForUpdate(offerId)
-                .orElseThrow(() -> DomainException.notFound("Dispatch offer not found"));
-        if (!offer.getCourierId().equals(courierId)) {
-            throw DomainException.forbidden("This dispatch offer belongs to another courier");
+    private boolean isRunnerTransportEligible(UUID runnerId, UUID universityId, double routeDistanceMeters) {
+        try {
+            RunnerEligibility eligibility = identityFacade.verifyEligibleRunner(runnerId, universityId);
+            return isTransportModeAllowed(eligibility.transportMode(), routeDistanceMeters);
+        } catch (DomainException ex) {
+            return false;
         }
-        if (!offer.isPending()) {
-            throw DomainException.conflict("Dispatch offer is no longer pending");
-        }
-        if (Instant.now().isAfter(offer.getExpiresAt())) {
-            offer.expire();
-            offerRepository.save(offer);
-            throw DomainException.conflict("Dispatch offer has expired");
-        }
-        offer.reject();
-        DispatchOfferEntity saved = offerRepository.save(offer);
-        eventRepository.save(new DispatchEventEntity(
-                offer.getDeliveryId(), courierId, offerId, "OFFER_REJECTED", null));
-        dispatchDelivery(offer.getDeliveryId());
-        return DispatchOfferResponse.from(saved);
     }
 
-    @Transactional
-    public DispatchOfferResponse acceptOffer(UUID courierId, UUID offerId) {
-        DispatchOfferEntity offer = offerRepository.findByIdForUpdate(offerId)
-                .orElseThrow(() -> DomainException.notFound("Dispatch offer not found"));
-        if (!offer.getCourierId().equals(courierId)) {
-            throw DomainException.forbidden("This dispatch offer belongs to another courier");
+    public static boolean isTransportModeAllowed(TransportMode mode, double routeDistanceMeters) {
+        if (routeDistanceMeters <= FOOT_MAX_ROUTE_METERS) {
+            return true;
         }
-        if (!offer.isPending()) {
-            throw DomainException.conflict("Dispatch offer is no longer pending");
+        if (routeDistanceMeters <= BICYCLE_MAX_ROUTE_METERS) {
+            return mode != TransportMode.FOOT;
         }
-        if (Instant.now().isAfter(offer.getExpiresAt())) {
-            offer.expire();
-            offerRepository.save(offer);
-            throw DomainException.conflict("Dispatch offer has expired");
-        }
-
-        DeliveryOrderEntity delivery = deliveryOrderRepository.findByIdForUpdate(offer.getDeliveryId())
-                .orElseThrow(() -> DomainException.notFound("Delivery order not found"));
-        if (delivery.getStatus() != OrderStatus.SEARCHING_RUNNER) {
-            throw DomainException.conflict("Delivery is already assigned or no longer searching");
-        }
-
-        identityFacade.verifyEligibleRunner(courierId, delivery.getUniversityId());
-        boolean hasActiveDelivery = deliveryOrderRepository
-                .findByRunnerIdAndStatusInOrderByCreatedAtDesc(
-                        courierId,
-                        List.of(
-                                OrderStatus.ASSIGNED,
-                                OrderStatus.ARRIVED_PICKUP,
-                                OrderStatus.IN_TRANSIT
-                        ))
-                .stream().findAny().isPresent();
-        if (hasActiveDelivery) {
-            throw DomainException.conflict("Courier already has an active delivery");
-        }
-        if (courierLocationService.getAvailabilityStatus(courierId) != CourierAvailability.AVAILABLE
-                || !courierLocationService.isHeartbeatActive(courierId)) {
-            throw DomainException.conflict("Courier is no longer available");
-        }
-
-        delivery.assignRunner(courierId);
-        deliveryOrderRepository.save(delivery);
-        offer.accept();
-        DispatchOfferEntity savedOffer = offerRepository.save(offer);
-
-        for (DispatchOfferEntity pending : offerRepository
-                .findByDeliveryIdAndStatus(delivery.getId(), OfferStatus.PENDING)) {
-            if (!pending.getId().equals(savedOffer.getId())) {
-                pending.cancel();
-                offerRepository.save(pending);
-            }
-        }
-
-        courierLocationService.setBusy(courierId);
-        eventRepository.save(new DispatchEventEntity(
-                delivery.getId(), courierId, savedOffer.getId(),
-                "COURIER_ASSIGNED", "Courier accepted dispatch offer"));
-        return DispatchOfferResponse.from(savedOffer);
+        return mode == TransportMode.SCOOTER || mode == TransportMode.BIKE;
     }
 
-    @Transactional
-    public DispatchOfferResponse acceptByDelivery(UUID courierId, UUID deliveryId) {
-        DispatchOfferEntity offer = offerRepository
-                .findByDeliveryIdAndCourierIdAndStatus(
-                        deliveryId, courierId, OfferStatus.PENDING)
-                .orElseThrow(() -> DomainException.conflict(
-                        "No pending dispatch offer exists for this delivery"));
-        return acceptOffer(courierId, offer.getId());
+    private void clearOrder(UUID orderId) {
+        openOrdersById.remove(orderId);
+        declinedRunnersByOrderId.remove(orderId);
+        activeOffersById.values().removeIf(offer -> offer.orderId().equals(orderId));
     }
 
-    @Scheduled(fixedDelayString = "${digiyac.dispatch.expiration-scan-ms:5000}")
-    @Transactional
-    public void expireAndRetryOffers() {
-        List<DispatchOfferEntity> expired = offerRepository.findByStatusAndExpiresAtBefore(
-                OfferStatus.PENDING, Instant.now());
-        for (DispatchOfferEntity offer : expired) {
-            offer.expire();
-            offerRepository.save(offer);
-            eventRepository.save(new DispatchEventEntity(
-                    offer.getDeliveryId(), offer.getCourierId(), offer.getId(),
-                    "OFFER_EXPIRED", null));
-            dispatchDelivery(offer.getDeliveryId());
-        }
+    private void purgeExpiredOffers() {
+        Instant now = clock.instant();
+        activeOffersById.values().removeIf(offer -> !offer.expiresAt().isAfter(now));
     }
 }

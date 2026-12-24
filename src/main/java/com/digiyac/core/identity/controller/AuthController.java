@@ -6,7 +6,7 @@ import com.digiyac.core.identity.UserSummary;
 import com.digiyac.core.identity.dto.AuthTokenResponse;
 import com.digiyac.core.identity.dto.GuestCheckoutRequest;
 import com.digiyac.core.identity.dto.LoginRequest;
-import com.digiyac.core.identity.dto.RegisterStudentRequest;
+import com.digiyac.core.identity.dto.RegisterUserRequest;
 import com.digiyac.core.identity.service.IdentityService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
@@ -29,9 +29,9 @@ public class AuthController {
     }
 
     @PostMapping("/register")
-    public ResponseEntity<ApiResponse<AuthTokenResponse>> register(@Valid @RequestBody RegisterStudentRequest request) {
+    public ResponseEntity<ApiResponse<AuthTokenResponse>> register(@Valid @RequestBody RegisterUserRequest request) {
         return ResponseEntity.status(HttpStatus.CREATED)
-                .body(ApiResponse.ok("Student registered", identityService.registerStudent(request)));
+                .body(ApiResponse.ok("Account registered", identityService.registerCustomer(request)));
     }
 
     @PostMapping("/login")
@@ -47,5 +47,10 @@ public class AuthController {
     @GetMapping("/me")
     public ApiResponse<UserSummary> me(@AuthenticationPrincipal AuthenticatedUser currentUser) {
         return ApiResponse.ok(identityService.requireActiveUser(currentUser.userId()));
+    }
+
+    @PostMapping("/refresh")
+    public ApiResponse<AuthTokenResponse> refresh(@AuthenticationPrincipal AuthenticatedUser currentUser) {
+        return ApiResponse.ok("Session refreshed", identityService.refreshSession(currentUser.userId()));
     }
 }

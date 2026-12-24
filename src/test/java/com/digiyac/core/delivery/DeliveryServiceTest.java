@@ -1,7 +1,6 @@
 package com.digiyac.core.delivery;
 
 import com.digiyac.core.common.DomainException;
-import com.digiyac.core.common.Money;
 import com.digiyac.core.delivery.dto.CompleteDeliveryRequest;
 import com.digiyac.core.delivery.dto.ConfirmPickupRequest;
 import com.digiyac.core.delivery.dto.CreateDeliveryOrderRequest;
@@ -11,8 +10,7 @@ import com.digiyac.core.delivery.dto.OrderCreatedResponse;
 import com.digiyac.core.delivery.entity.DeliveryOrderEntity;
 import com.digiyac.core.delivery.port.DeliverySettlementPort;
 import com.digiyac.core.delivery.repository.DeliveryOrderRepository;
-import com.digiyac.core.delivery.port.DeliveryPricingPort;
-import com.digiyac.core.delivery.port.FeeQuote;
+import com.digiyac.core.delivery.service.DefaultDeliveryPricingAdapter;
 import com.digiyac.core.delivery.service.DeliveryService;
 import com.digiyac.core.identity.AccountTier;
 import com.digiyac.core.identity.IdentityFacade;
@@ -77,7 +75,7 @@ class DeliveryServiceTest {
         IdentityFacade identityFacade = new IdentityFacade() {
             @Override
             public UserSummary requireActiveUser(UUID userId) {
-                return new UserSummary(userId, campusId, "Student", "+234800", "s@uni.edu", UserRole.STUDENT, AccountTier.STANDARD, false);
+                return new UserSummary(userId, campusId, "Customer", "+233240000000", "c@example.com", UserRole.CUSTOMER, AccountTier.STANDARD, false);
             }
 
             @Override
@@ -94,9 +92,7 @@ class DeliveryServiceTest {
         deliveryService = new DeliveryService(
                 orderRepository,
                 identityFacade,
-                (DeliveryPricingPort) (universityId, pickupLandmarkId, dropoffLandmarkId,
-                                         pickupLat, pickupLng, dropoffLat, dropoffLng)
-                        -> new FeeQuote(Money.ofMinor(1_000L, "GHS"), 2000),
+                new DefaultDeliveryPricingAdapter(),
                 settlementPort,
                 new BCryptPasswordEncoder(),
                 publishedEvents::add

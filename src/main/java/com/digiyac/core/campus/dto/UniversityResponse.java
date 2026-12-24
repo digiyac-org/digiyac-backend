@@ -16,9 +16,7 @@ public record UniversityResponse(
         long debtLimitMinor,
         BigDecimal surgeMultiplier,
         boolean active,
-        boolean campusBoundaryConfigured,
-        Instant createdAt,
-        Instant updatedAt
+        Instant createdAt
 ) {
     public static UniversityResponse from(UniversityEntity entity) {
         return new UniversityResponse(
@@ -31,9 +29,7 @@ public record UniversityResponse(
                 entity.getDebtLimitMinor(),
                 entity.getSurgeMultiplier(),
                 entity.isActive(),
-                entity.getCampusBoundary() != null,
-                entity.getCreatedAt(),
-                entity.getUpdatedAt()
+                entity.getCreatedAt()
         );
     }
 }

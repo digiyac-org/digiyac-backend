@@ -1,122 +1,123 @@
 package com.digiyac.core.campus.service;
 
-import com.digiyac.core.common.DomainException;
-import com.digiyac.core.campus.dto.CampusBoundaryRequest;
-import com.digiyac.core.campus.dto.UniversityRequest;
+import com.digiyac.core.campus.dto.CampusLandmarkResponse;
+import com.digiyac.core.campus.dto.CreateLandmarkRequest;
+import com.digiyac.core.campus.dto.CreateUniversityRequest;
 import com.digiyac.core.campus.dto.UniversityResponse;
-import com.digiyac.core.campus.dto.UniversityStatusRequest;
+import com.digiyac.core.campus.dto.UpdateUniversityPricingRequest;
+import com.digiyac.core.campus.entity.CampusLandmarkEntity;
 import com.digiyac.core.campus.entity.UniversityEntity;
+import com.digiyac.core.campus.repository.CampusLandmarkRepository;
 import com.digiyac.core.campus.repository.UniversityRepository;
-import org.locationtech.jts.geom.Coordinate;
-import org.locationtech.jts.geom.GeometryFactory;
-import org.locationtech.jts.geom.Polygon;
-import org.locationtech.jts.geom.PrecisionModel;
+import com.digiyac.core.common.DomainException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
 
 @Service
-@Transactional(readOnly = true)
 public class CampusService {
 
-    private static final GeometryFactory GEOMETRY_FACTORY =
-            new GeometryFactory(new PrecisionModel(), 4326);
-
     private final UniversityRepository universityRepository;
+    private final CampusLandmarkRepository landmarkRepository;
 
-    public CampusService(UniversityRepository universityRepository) {
+    public CampusService(
+            UniversityRepository universityRepository,
+            CampusLandmarkRepository landmarkRepository
+    ) {
         this.universityRepository = universityRepository;
+        this.landmarkRepository = landmarkRepository;
     }
 
-    @Transactional
-    public UniversityResponse create(UniversityRequest request) {
-        String slug = request.slug().trim().toLowerCase(Locale.ROOT);
-        if (universityRepository.existsBySlug(slug)) {
-            throw DomainException.conflict("University slug already exists");
-        }
-        UniversityEntity entity = new UniversityEntity(
-                request.name(),
-                slug,
-                request.currency(),
-                request.baseFeeMinor(),
-                request.commissionBps(),
-                request.debtLimitMinor(),
-                request.surgeMultiplier()
-        );
-        return UniversityResponse.from(universityRepository.save(entity));
-    }
-
-    public List<UniversityResponse> list() {
-        return universityRepository.findAll().stream()
+    @Transactional(readOnly = true)
+    public List<UniversityResponse> listActiveUniversities() {
+        return universityRepository.findByActiveTrueOrderByNameAsc().stream()
                 .map(UniversityResponse::from)
                 .toList();
     }
 
-    public UniversityResponse get(UUID universityId) {
+    @Transactional(readOnly = true)
+    public List<UniversityResponse> listAllUniversities() {
+        return universityRepository.findAllByOrderByNameAsc().stream()
+                .map(UniversityResponse::from)
+                .toList();
+    }
+
+    @Transactional(readOnly = true)
+    public UniversityResponse getUniversity(UUID universityId) {
         return UniversityResponse.from(requireUniversity(universityId));
     }
 
     @Transactional
-    public UniversityResponse update(UUID universityId, UniversityRequest request) {
-        UniversityEntity university = requireUniversity(universityId);
+    public UniversityResponse createUniversity(CreateUniversityRequest request) {
         String slug = request.slug().trim().toLowerCase(Locale.ROOT);
-        if (!university.getSlug().equals(slug)
-                && universityRepository.existsBySlug(slug)) {
-            throw DomainException.conflict("University slug already exists");
+        if (universityRepository.existsBySlugIgnoreCase(slug)) {
+            throw DomainException.conflict("University slug already exists: " + slug);
         }
-        university.update(
-                request.name(),
+
+        UniversityEntity entity = new UniversityEntity(
+                request.name().trim(),
                 slug,
-                request.currency(),
+                request.currency() != null ? request.currency().toUpperCase(Locale.ROOT) : "GHS",
+                request.baseFeeMinor() != null ? request.baseFeeMinor() : 500L,
+                request.commissionBps() != null ? request.commissionBps() : 2000,
+                request.debtLimitMinor() != null ? request.debtLimitMinor() : 5000L,
+                request.surgeMultiplier() != null ? request.surgeMultiplier() : new BigDecimal("1.00")
+        );
+        return UniversityResponse.from(universityRepository.save(entity));
+    }
+
+    @Transactional
+    public UniversityResponse updateUniversityPricing(UUID universityId, UpdateUniversityPricingRequest request) {
+        UniversityEntity university = requireUniversity(universityId);
+        university.updatePricing(
                 request.baseFeeMinor(),
                 request.commissionBps(),
                 request.debtLimitMinor(),
-                request.surgeMultiplier()
+                request.surgeMultiplier(),
+                request.active()
         );
         return UniversityResponse.from(universityRepository.save(university));
     }
 
-    @Transactional
-    public UniversityResponse setStatus(UUID universityId, UniversityStatusRequest request) {
-        UniversityEntity university = requireUniversity(universityId);
-        university.setActive(request.active());
-        return UniversityResponse.from(universityRepository.save(university));
+    @Transactional(readOnly = true)
+    public List<CampusLandmarkResponse> listLandmarks(UUID universityId) {
+        requireUniversity(universityId);
+        return landmarkRepository.findByUniversityIdAndActiveTrueOrderByZoneCodeAscNameAsc(universityId).stream()
+                .map(CampusLandmarkResponse::from)
+                .toList();
     }
 
     @Transactional
-    public UniversityResponse setBoundary(UUID universityId, CampusBoundaryRequest request) {
-        UniversityEntity university = requireUniversity(universityId);
-        Coordinate[] coordinates = new Coordinate[request.points().size()];
-        for (int i = 0; i < request.points().size(); i++) {
-            var point = request.points().get(i);
-            coordinates[i] = new Coordinate(
-                    point.lng().doubleValue(),
-                    point.lat().doubleValue()
-            );
+    public CampusLandmarkResponse createLandmark(UUID universityId, CreateLandmarkRequest request) {
+        requireUniversity(universityId);
+        String trimmedName = request.name().trim();
+        if (landmarkRepository.existsByUniversityIdAndNameIgnoreCaseAndActiveTrue(universityId, trimmedName)) {
+            throw DomainException.conflict("Active landmark already exists on this campus: " + trimmedName);
         }
-        Coordinate first = coordinates[0];
-        if (!first.equals2D(coordinates[coordinates.length - 1])) {
-            Coordinate[] closed = new Coordinate[coordinates.length + 1];
-            System.arraycopy(coordinates, 0, closed, 0, coordinates.length);
-            closed[closed.length - 1] = new Coordinate(first.x, first.y);
-            coordinates = closed;
-        }
-        if (coordinates.length < 4) {
-            throw new IllegalArgumentException("Campus boundary requires at least 3 unique points");
-        }
-        Polygon polygon = GEOMETRY_FACTORY.createPolygon(coordinates);
-        polygon.setSRID(4326);
-        if (!polygon.isValid()) {
-            throw new IllegalArgumentException("Campus boundary polygon is invalid");
-        }
-        university.setCampusBoundary(polygon);
-        return UniversityResponse.from(universityRepository.save(university));
+
+        CampusLandmarkEntity landmark = new CampusLandmarkEntity(
+                universityId,
+                trimmedName,
+                request.zoneCode().trim(),
+                request.lat(),
+                request.lng()
+        );
+        return CampusLandmarkResponse.from(landmarkRepository.save(landmark));
     }
 
-    public UniversityEntity requireUniversity(UUID universityId) {
+    @Transactional
+    public void deactivateLandmark(UUID universityId, UUID landmarkId) {
+        CampusLandmarkEntity landmark = landmarkRepository.findByIdAndUniversityId(landmarkId, universityId)
+                .orElseThrow(() -> DomainException.notFound("Campus landmark not found"));
+        landmark.deactivate();
+        landmarkRepository.save(landmark);
+    }
+
+    private UniversityEntity requireUniversity(UUID universityId) {
         return universityRepository.findById(universityId)
                 .orElseThrow(() -> DomainException.notFound("University not found"));
     }

@@ -57,6 +57,9 @@ services:
       REDIS_PORT: 6379
       SERVER_PORT: 8080
       JWT_SECRET: ${JWT_SECRET:-change-this-to-a-long-random-256-bit-secret-in-local-dev}
+      SUPER_ADMIN_EMAIL: ${SUPER_ADMIN_EMAIL:-lead@digiyac.local}
+      SUPER_ADMIN_PHONE: ${SUPER_ADMIN_PHONE:-+233200000001}
+      SUPER_ADMIN_PASSWORD: ${SUPER_ADMIN_PASSWORD:-}
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/api/v1/system/ping || exit 1"]
       interval: 10s

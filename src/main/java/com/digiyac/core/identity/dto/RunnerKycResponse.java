@@ -10,7 +10,7 @@ import java.util.UUID;
 public record RunnerKycResponse(
         UUID userId,
         UUID universityId,
-        String matricNumber,
+        String nationalIdNumber,
         TransportMode transportMode,
         RunnerKycStatus kycStatus,
         int trustTier,
@@ -21,7 +21,7 @@ public record RunnerKycResponse(
         return new RunnerKycResponse(
                 entity.getUserId(),
                 entity.getUniversityId(),
-                entity.getMatricNumber(),
+                entity.getNationalIdNumber(),
                 entity.getTransportMode(),
                 entity.getKycStatus(),
                 entity.getTrustTier(),

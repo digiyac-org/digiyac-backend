@@ -2,6 +2,8 @@ package com.digiyac.core.identity.service;
 
 import com.digiyac.core.common.DomainException;
 import com.digiyac.core.identity.AccountTier;
+import com.digiyac.core.identity.AdminIdentityFacade;
+import com.digiyac.core.identity.AdminRunnerKycView;
 import com.digiyac.core.identity.IdentityFacade;
 import com.digiyac.core.identity.RunnerEligibility;
 import com.digiyac.core.identity.RunnerKycStatus;
@@ -10,7 +12,7 @@ import com.digiyac.core.identity.UserSummary;
 import com.digiyac.core.identity.dto.AuthTokenResponse;
 import com.digiyac.core.identity.dto.GuestCheckoutRequest;
 import com.digiyac.core.identity.dto.LoginRequest;
-import com.digiyac.core.identity.dto.RegisterStudentRequest;
+import com.digiyac.core.identity.dto.RegisterUserRequest;
 import com.digiyac.core.identity.dto.RunnerKycResponse;
 import com.digiyac.core.identity.dto.SubmitRunnerKycRequest;
 import com.digiyac.core.identity.entity.RunnerProfileEntity;
@@ -26,13 +28,17 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 @Service
 @Transactional(readOnly = true)
-public class IdentityService implements IdentityFacade {
+public class IdentityService implements IdentityFacade, AdminIdentityFacade {
 
     private final UserRepository userRepository;
     private final RunnerProfileRepository runnerProfileRepository;
@@ -52,7 +58,7 @@ public class IdentityService implements IdentityFacade {
     }
 
     @Transactional
-    public AuthTokenResponse registerStudent(RegisterStudentRequest request) {
+    public AuthTokenResponse registerCustomer(RegisterUserRequest request) {
         String phone = normalizePhone(request.phone());
         String email = normalizeEmail(request.email());
         String passwordHash = passwordEncoder.encode(request.password());
@@ -84,7 +90,7 @@ public class IdentityService implements IdentityFacade {
                 phone,
                 email,
                 passwordHash,
-                UserRole.STUDENT,
+                UserRole.CUSTOMER,
                 AccountTier.STANDARD
         );
         UserEntity saved = userRepository.save(created);
@@ -129,7 +135,7 @@ public class IdentityService implements IdentityFacade {
                 phone,
                 null,
                 null,
-                UserRole.STUDENT,
+                UserRole.CUSTOMER,
                 AccountTier.LIGHT
         );
         UserEntity saved = userRepository.save(guest);
@@ -144,18 +150,44 @@ public class IdentityService implements IdentityFacade {
             throw DomainException.forbidden("Suspended users cannot apply as runners");
         }
         if (user.getAccountTier() == AccountTier.LIGHT) {
-            throw DomainException.forbidden("Complete standard student registration before applying as a runner");
+            throw DomainException.forbidden("Complete standard account registration before applying as a courier");
         }
-        if (runnerProfileRepository.existsById(userId)) {
-            throw DomainException.conflict("Runner KYC profile already submitted");
-        }
-
-        String matric = request.matricNumber().trim().toUpperCase(Locale.ROOT);
-        if (runnerProfileRepository.existsByUniversityIdAndMatricNumberIgnoreCase(request.universityId(), matric)) {
-            throw DomainException.conflict("Matric number is already registered on this campus");
-        }
-
+        String nationalId = request.nationalIdNumber().trim().toUpperCase(Locale.ROOT);
         String bankHash = sha256Hex(request.bankCode().trim() + ":" + request.accountNumber().trim());
+
+        Optional<RunnerProfileEntity> existingOpt = runnerProfileRepository.findById(userId);
+        if (existingOpt.isPresent()) {
+            RunnerProfileEntity existing = existingOpt.get();
+            if (existing.getKycStatus() == RunnerKycStatus.SUSPENDED) {
+                throw DomainException.forbidden("Suspended courier profiles cannot resubmit KYC");
+            }
+            if (existing.getKycStatus() != RunnerKycStatus.REJECTED) {
+                throw DomainException.conflict("Runner KYC profile already submitted");
+            }
+            if (runnerProfileRepository.existsByUniversityIdAndNationalIdNumberIgnoreCaseAndUserIdNot(
+                    request.universityId(), nationalId, userId
+            )) {
+                throw DomainException.conflict("National ID is already registered in this service area");
+            }
+            if (runnerProfileRepository.existsByBankAccountHashAndUserIdNot(bankHash, userId)) {
+                throw DomainException.conflict("Bank account is already linked to another runner profile");
+            }
+
+            existing.resubmit(
+                    request.universityId(),
+                    nationalId,
+                    bankHash,
+                    request.idDocumentUrl().trim(),
+                    request.liveSelfieUrl().trim(),
+                    normalizePhone(request.guarantorPhone()),
+                    request.transportMode()
+            );
+            return RunnerKycResponse.from(runnerProfileRepository.save(existing));
+        }
+
+        if (runnerProfileRepository.existsByUniversityIdAndNationalIdNumberIgnoreCase(request.universityId(), nationalId)) {
+            throw DomainException.conflict("National ID is already registered in this service area");
+        }
         if (runnerProfileRepository.existsByBankAccountHash(bankHash)) {
             throw DomainException.conflict("Bank account is already linked to another runner profile");
         }
@@ -163,7 +195,7 @@ public class IdentityService implements IdentityFacade {
         RunnerProfileEntity profile = new RunnerProfileEntity(
                 userId,
                 request.universityId(),
-                matric,
+                nationalId,
                 bankHash,
                 request.idDocumentUrl().trim(),
                 request.liveSelfieUrl().trim(),
@@ -177,6 +209,16 @@ public class IdentityService implements IdentityFacade {
         RunnerProfileEntity profile = runnerProfileRepository.findById(userId)
                 .orElseThrow(() -> DomainException.notFound("Runner KYC profile not found"));
         return RunnerKycResponse.from(profile);
+    }
+
+    @Transactional(readOnly = true)
+    public AuthTokenResponse refreshSession(UUID userId) {
+        UserEntity user = userRepository.findById(userId)
+                .orElseThrow(() -> DomainException.notFound("User not found"));
+        if (user.isSuspended()) {
+            throw DomainException.forbidden("User account is suspended");
+        }
+        return buildAuthResponse(user);
     }
 
     @Override
@@ -211,6 +253,93 @@ public class IdentityService implements IdentityFacade {
                 profile.getUniversityId(),
                 profile.getTrustTier(),
                 profile.getTransportMode()
+        );
+    }
+
+    @Override
+    public List<AdminRunnerKycView> listRunnerKycApplications(RunnerKycStatus status) {
+        List<RunnerProfileEntity> profiles = status == null
+                ? runnerProfileRepository.findAllByOrderByCreatedAtDesc()
+                : runnerProfileRepository.findByKycStatusOrderByCreatedAtDesc(status);
+
+        if (profiles.isEmpty()) {
+            return List.of();
+        }
+
+        List<UUID> userIds = profiles.stream().map(RunnerProfileEntity::getUserId).toList();
+        Map<UUID, UserEntity> usersById = userRepository.findAllById(userIds).stream()
+                .collect(Collectors.toMap(UserEntity::getId, Function.identity()));
+
+        return profiles.stream()
+                .map(profile -> toAdminKycView(profile, usersById.get(profile.getUserId())))
+                .toList();
+    }
+
+    @Override
+    @Transactional
+    public AdminRunnerKycView reviewRunnerKyc(UUID runnerUserId, RunnerKycStatus targetStatus) {
+        if (targetStatus == null || targetStatus == RunnerKycStatus.PENDING_APPROVAL) {
+            throw new IllegalArgumentException("Target KYC status must be APPROVED, REJECTED, or SUSPENDED");
+        }
+        RunnerProfileEntity profile = runnerProfileRepository.findById(runnerUserId)
+                .orElseThrow(() -> DomainException.notFound("Runner KYC profile not found"));
+        UserEntity user = userRepository.findById(runnerUserId)
+                .orElseThrow(() -> DomainException.notFound("Runner user not found"));
+
+        profile.updateKycStatus(targetStatus);
+        RunnerProfileEntity savedProfile = runnerProfileRepository.save(profile);
+
+        if (targetStatus == RunnerKycStatus.APPROVED) {
+            user.promoteToRunner();
+            userRepository.save(user);
+        }
+
+        return toAdminKycView(savedProfile, user);
+    }
+
+    @Override
+    @Transactional
+    public boolean bootstrapSuperAdminIfConfigured(String email, String phone, String rawPassword, String fullName) {
+        if (rawPassword == null || rawPassword.isBlank() || email == null || email.isBlank() || phone == null || phone.isBlank()) {
+            return false;
+        }
+        String normalizedEmail = normalizeEmail(email);
+        String normalizedPhone = normalizePhone(phone);
+
+        if (userRepository.existsByEmailIgnoreCase(normalizedEmail) || userRepository.findByPhone(normalizedPhone).isPresent()) {
+            return false;
+        }
+
+        UserEntity admin = new UserEntity(
+                null,
+                fullName == null || fullName.isBlank() ? "DIGIYAC Lead Admin" : fullName.trim(),
+                normalizedPhone,
+                normalizedEmail,
+                passwordEncoder.encode(rawPassword),
+                UserRole.SUPER_ADMIN,
+                AccountTier.STANDARD
+        );
+        userRepository.save(admin);
+        return true;
+    }
+
+    private AdminRunnerKycView toAdminKycView(RunnerProfileEntity profile, UserEntity user) {
+        return new AdminRunnerKycView(
+                profile.getUserId(),
+                profile.getUniversityId(),
+                user != null ? user.getFullName() : "Unknown Customer",
+                user != null ? user.getPhone() : "",
+                user != null ? user.getEmail() : null,
+                profile.getNationalIdNumber(),
+                profile.getTransportMode(),
+                profile.getIdDocumentUrl(),
+                profile.getLiveSelfieUrl(),
+                profile.getGuarantorPhone(),
+                profile.getKycStatus(),
+                profile.getTrustTier(),
+                profile.getRatingAvg(),
+                profile.isOnline(),
+                profile.getCreatedAt()
         );
     }
 

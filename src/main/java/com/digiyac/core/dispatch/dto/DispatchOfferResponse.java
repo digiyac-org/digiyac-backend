@@ -1,33 +1,24 @@
 package com.digiyac.core.dispatch.dto;
 
-import com.digiyac.core.dispatch.OfferStatus;
-import com.digiyac.core.dispatch.entity.DispatchOfferEntity;
+import com.digiyac.core.delivery.PaymentMode;
 
 import java.time.Instant;
 import java.util.UUID;
 
 public record DispatchOfferResponse(
-        UUID id,
-        UUID deliveryId,
-        UUID courierId,
-        OfferStatus status,
-        int waveNumber,
-        int attemptNumber,
-        Instant createdAt,
-        Instant expiresAt,
-        Instant respondedAt
+        UUID offerId,
+        UUID orderId,
+        String trackingCode,
+        UUID universityId,
+        UUID runnerId,
+        String pickupLabel,
+        String dropoffLabel,
+        String packageDescription,
+        double pickupLat,
+        double pickupLng,
+        PaymentMode paymentMode,
+        long deliveryFeeMinor,
+        double distanceMeters,
+        Instant expiresAt
 ) {
-    public static DispatchOfferResponse from(DispatchOfferEntity entity) {
-        return new DispatchOfferResponse(
-                entity.getId(),
-                entity.getDeliveryId(),
-                entity.getCourierId(),
-                entity.getStatus(),
-                entity.getWaveNumber(),
-                entity.getAttemptNumber(),
-                entity.getCreatedAt(),
-                entity.getExpiresAt(),
-                entity.getRespondedAt()
-        );
-    }
 }

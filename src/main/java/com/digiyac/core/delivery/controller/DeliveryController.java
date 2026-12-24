@@ -10,7 +10,6 @@ import com.digiyac.core.delivery.dto.GeoLocationRequest;
 import com.digiyac.core.delivery.dto.OrderCreatedResponse;
 import com.digiyac.core.delivery.dto.PublicTrackingResponse;
 import com.digiyac.core.delivery.service.DeliveryService;
-import com.digiyac.core.dispatch.service.DispatchService;
 import com.digiyac.core.identity.AuthenticatedUser;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
@@ -32,11 +31,9 @@ import java.util.UUID;
 public class DeliveryController {
 
     private final DeliveryService deliveryService;
-    private final DispatchService dispatchService;
 
-    public DeliveryController(DeliveryService deliveryService, DispatchService dispatchService) {
+    public DeliveryController(DeliveryService deliveryService) {
         this.deliveryService = deliveryService;
-        this.dispatchService = dispatchService;
     }
 
     @PostMapping
@@ -84,9 +81,7 @@ public class DeliveryController {
             @PathVariable UUID orderId,
             @AuthenticationPrincipal AuthenticatedUser currentUser
     ) {
-        dispatchService.acceptByDelivery(currentUser.userId(), orderId);
-        DeliveryOrderResponse accepted = deliveryService.getOrder(orderId, currentUser);
-        return ApiResponse.ok("Order assigned", accepted);
+        return ApiResponse.ok("Order assigned", deliveryService.acceptOrder(orderId, currentUser.userId()));
     }
 
     @PostMapping("/{orderId}/arrive-pickup")
