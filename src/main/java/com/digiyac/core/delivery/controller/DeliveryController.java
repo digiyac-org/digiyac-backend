@@ -76,6 +76,17 @@ public class DeliveryController {
         return ApiResponse.ok("Escrow confirmed; searching runner", deliveryService.confirmEscrowPayment(orderId));
     }
 
+    @PostMapping("/{orderId}/pay-escrow")
+    public ApiResponse<DeliveryOrderResponse> payEscrow(
+            @PathVariable UUID orderId,
+            @AuthenticationPrincipal AuthenticatedUser currentUser
+    ) {
+        return ApiResponse.ok(
+                "Escrow payment confirmed; searching for a nearby courier",
+                deliveryService.payEscrowAsRequester(orderId, currentUser.userId())
+        );
+    }
+
     @PostMapping("/{orderId}/accept")
     public ApiResponse<DeliveryOrderResponse> accept(
             @PathVariable UUID orderId,
