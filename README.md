@@ -24,13 +24,13 @@ Whether a student is sending keys, lecture notes, food, or a parcel to a friend 
 
 ## Technology Stack
 
-| Layer | Technology |
-| :--- | :--- |
-| **Language & Runtime** | Java 21 LTS (Virtual Threads enabled) |
-| **Framework** | Spring Boot 3.4.5 (Web, Security, Validation, Data JPA, WebSocket, Actuator) |
-| **Database & Spatial** | PostgreSQL 16 + PostGIS 3.4 + Hibernate Spatial + Flyway Migrations |
-| **Cache & Presence** | Redis 7 |
-| **API Documentation** | Springdoc OpenAPI 3 (`/swagger-ui.html`, `/v3/api-docs`) |
+| Layer                        | Technology                                                                   |
+| :--------------------------- | :--------------------------------------------------------------------------- |
+| **Language & Runtime** | Java 21 LTS (Virtual Threads enabled)                                        |
+| **Framework**          | Spring Boot 3.4.5 (Web, Security, Validation, Data JPA, WebSocket, Actuator) |
+| **Database & Spatial** | PostgreSQL 16 + PostGIS 3.4 + Hibernate Spatial + Flyway Migrations          |
+| **Cache & Presence**   | Redis 7                                                                      |
+| **API Documentation**  | Springdoc OpenAPI 3 (`/swagger-ui.html`, `/v3/api-docs`)                 |
 
 ---
 
@@ -56,37 +56,46 @@ src/main/java/com/digiyac/core/
 ## Local Development Quickstart
 
 ### Prerequisites
+
 - JDK 21 LTS
 - Docker & Docker Compose
 - *(No global Maven installation required — use the committed Maven Wrapper)*
 
 ### 1. Run Full Stack with Docker (Recommended)
+
 ```bash
 cp .env.example .env
 docker compose -f infra/docker-compose.yml up -d --build
 ```
+
 This starts PostgreSQL 16 + PostGIS (`5433` on the host), Redis 7 (`6379`), and `digiyac-backend` (`8080`). PostgreSQL's host port is configurable with `POSTGRES_HOST_PORT` in `.env`.
 
 ### 2. Or Run Infrastructure Only + Local API
+
 Start only PostgreSQL and Redis in Docker:
+
 ```bash
 docker compose -f infra/docker-compose.yml up -d postgres redis
 ```
+
 PostgreSQL is exposed on host port `5433` by default, avoiding conflicts with a local PostgreSQL server on `5432`. To use another port, set `POSTGRES_HOST_PORT` in `.env`; when running the API locally, set `POSTGRES_PORT` to that same port (for example, `POSTGRES_PORT=5433 ./mvnw spring-boot:run`).
 
 **Windows (PowerShell):**
+
 ```powershell
 .\mvnw.cmd test
 .\mvnw.cmd spring-boot:run
 ```
 
 **macOS / Linux:**
+
 ```bash
 ./mvnw test
 ./mvnw spring-boot:run
 ```
 
 ### 3. Verify Endpoints
+
 - **Health Check:** `GET http://localhost:8080/api/v1/system/ping`
 - **Swagger UI:** `http://localhost:8080/swagger-ui.html`
 - **OpenAPI Spec:** `http://localhost:8080/v3/api-docs`
