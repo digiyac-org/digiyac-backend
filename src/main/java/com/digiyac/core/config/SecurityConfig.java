@@ -50,10 +50,12 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.GET, "/api/v1/corridor/trips").permitAll()
                         .requestMatchers(
                                 "/api/v1/system/ping",
+                                "/error",
                                 "/api/v1/auth/register",
                                 "/api/v1/auth/login",
                                 "/api/v1/auth/guest",
                                 "/api/v1/deliveries/track/**",
+                                "/api/v1/payments/webhooks/paystack",
                                 "/ws/**",
                                 "/swagger-ui/**",
                                 "/swagger-ui.html",
