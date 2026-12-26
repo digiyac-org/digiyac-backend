@@ -2,6 +2,8 @@ package com.digiyac.core.identity.security;
 
 import com.digiyac.core.common.DomainException;
 import com.digiyac.core.identity.AuthenticatedUser;
+import com.digiyac.core.identity.IdentityFacade;
+import com.digiyac.core.identity.UserSummary;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -22,9 +24,11 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
     private static final String BEARER_PREFIX = "Bearer ";
 
     private final JwtTokenService jwtTokenService;
+    private final IdentityFacade identityFacade;
 
-    public JwtAuthenticationFilter(JwtTokenService jwtTokenService) {
+    public JwtAuthenticationFilter(JwtTokenService jwtTokenService, IdentityFacade identityFacade) {
         this.jwtTokenService = jwtTokenService;
+        this.identityFacade = identityFacade;
     }
 
     @Override
@@ -37,13 +41,24 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         if (header != null && header.startsWith(BEARER_PREFIX)) {
             String token = header.substring(BEARER_PREFIX.length()).trim();
             try {
-                AuthenticatedUser user = jwtTokenService.parseAndVerify(token);
-                var auth = new UsernamePasswordAuthenticationToken(
-                        user,
-                        null,
-                        List.of(new SimpleGrantedAuthority("ROLE_" + user.role().name()))
-                );
-                SecurityContextHolder.getContext().setAuthentication(auth);
+                AuthenticatedUser tokenUser = jwtTokenService.parseAndVerify(token);
+                UserSummary activeUser = identityFacade.requireActiveUser(tokenUser.userId());
+                if (activeUser == null || activeUser.suspended()) {
+                    SecurityContextHolder.clearContext();
+                } else {
+                    AuthenticatedUser currentUser = new AuthenticatedUser(
+                            activeUser.id(),
+                            activeUser.role(),
+                            activeUser.universityId(),
+                            activeUser.phone()
+                    );
+                    var auth = new UsernamePasswordAuthenticationToken(
+                            currentUser,
+                            null,
+                            List.of(new SimpleGrantedAuthority("ROLE_" + currentUser.role().name()))
+                    );
+                    SecurityContextHolder.getContext().setAuthentication(auth);
+                }
             } catch (DomainException ex) {
                 SecurityContextHolder.clearContext();
             }

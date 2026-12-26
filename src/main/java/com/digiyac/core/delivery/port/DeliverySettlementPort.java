@@ -17,4 +17,12 @@ public interface DeliverySettlementPort {
             Money deliveryFee,
             int commissionBps
     );
+
+    default boolean refundEscrowIfLocked(UUID orderId, UUID requesterId, Money deliveryFee) {
+        return false;
+    }
+
+    default boolean isCourierBlockedFromCashOrders(UUID runnerId, String currency) {
+        return false;
+    }
 }

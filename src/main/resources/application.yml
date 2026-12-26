@@ -29,9 +29,13 @@ spring:
     redis:
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
+      password: ${SPRING_DATA_REDIS_PASSWORD:}
 
 server:
   port: ${SERVER_PORT:8080}
+  error:
+    include-message: never
+    include-stacktrace: never
 
 management:
   endpoints:
@@ -41,8 +45,10 @@ management:
 
 springdoc:
   api-docs:
+    enabled: ${SPRINGDOC_ENABLED:false}
     path: /v3/api-docs
   swagger-ui:
+    enabled: ${SPRINGDOC_ENABLED:false}
     path: /swagger-ui.html
 
 digiyac:

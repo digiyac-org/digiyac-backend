@@ -25,8 +25,11 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -40,6 +43,7 @@ class TravelerTripServiceTest {
     private Instant now;
     private Map<UUID, TravelerTripEntity> trips;
     private Map<UUID, DeliveryOrderEntity> orders;
+    private Set<UUID> suspendedUsers;
     private TravelerTripService service;
 
     @BeforeEach
@@ -50,6 +54,7 @@ class TravelerTripServiceTest {
         now = Instant.parse("2026-12-23T12:00:00Z");
         trips = new HashMap<>();
         orders = new HashMap<>();
+        suspendedUsers = new HashSet<>();
 
         TravelerTripRepository tripRepo = (TravelerTripRepository) Proxy.newProxyInstance(
                 TravelerTripRepository.class.getClassLoader(),
@@ -65,6 +70,12 @@ class TravelerTripServiceTest {
                     case "findByTravelerUserIdOrderByDepartureAtDesc" -> trips.values().stream()
                             .filter(t -> t.getTravelerUserId().equals(args[0]))
                             .toList();
+                    case "findByStatusAndAvailableSlotsGreaterThanAndDepartureAtAfterOrderByDepartureAtAsc" ->
+                            trips.values().stream()
+                                    .filter(t -> t.getStatus() == args[0]
+                                            && t.getAvailableSlots() > (int) args[1]
+                                            && t.getDepartureAt().isAfter((Instant) args[2]))
+                                    .toList();
                     default -> throw new UnsupportedOperationException(method.getName());
                 }
         );
@@ -73,12 +84,18 @@ class TravelerTripServiceTest {
                 DeliveryOrderRepository.class.getClassLoader(),
                 new Class<?>[]{DeliveryOrderRepository.class},
                 (proxy, method, args) -> switch (method.getName()) {
-                    case "save" -> {
+                    case "save", "saveAndFlush" -> {
                         DeliveryOrderEntity o = (DeliveryOrderEntity) args[0];
                         if (o.getId() == null) o.setIdForTest(UUID.randomUUID());
                         orders.put(o.getId(), o);
                         yield o;
                     }
+                    case "findById" -> Optional.ofNullable(orders.get((UUID) args[0]));
+                    case "findByFulfillmentModeAndStatusAndCreatedAtBefore" -> orders.values().stream()
+                            .filter(o -> o.getFulfillmentMode() == args[0]
+                                    && o.getStatus() == args[1]
+                                    && o.getCreatedAt().isBefore((Instant) args[2]))
+                            .toList();
                     default -> throw new UnsupportedOperationException(method.getName());
                 }
         );
@@ -86,8 +103,11 @@ class TravelerTripServiceTest {
         IdentityFacade identityFacade = new IdentityFacade() {
             @Override
             public UserSummary requireActiveUser(UUID userId) {
+                if (suspendedUsers.contains(userId)) {
+                    throw DomainException.forbidden("User account is suspended");
+                }
                 return new UserSummary(
-                        userId, ttuId, userId.equals(travelerId) ? "Kofi Traveler" : "Ama Sender",
+                        userId, ttuId, userId.equals(travelerId) ? "Kwame Mensah" : "Ama Sender",
                         "+233240000001", "user@example.com", UserRole.CUSTOMER, AccountTier.STANDARD, false
                 );
             }
@@ -103,6 +123,7 @@ class TravelerTripServiceTest {
                 orderRepo,
                 identityFacade,
                 new BCryptPasswordEncoder(),
+                30L,
                 Clock.fixed(now, ZoneOffset.UTC)
         );
     }
@@ -162,5 +183,41 @@ class TravelerTripServiceTest {
         )))
                 .isInstanceOf(DomainException.class)
                 .hasMessageContaining("no available parcel slots");
+    }
+
+    @Test
+    void searchOpenTripsMinimizesTravelerNameAndExcludesSuspendedTravelers() {
+        TravelerTripResponse trip = service.createTrip(travelerId, new CreateTravelerTripRequest(
+                ttuId, "Takoradi", "Accra", "Takoradi VIP", "Circle VIP",
+                now.plusSeconds(7200), ParcelSize.SMALL_BOX, 2, 4_000L, "VIP"
+        ));
+        assertThat(trip.travelerName()).isEqualTo("Kwame M.");
+        assertThat(service.searchOpenTrips(null, null))
+                .singleElement()
+                .extracting(TravelerTripResponse::travelerName)
+                .isEqualTo("Kwame M.");
+
+        suspendedUsers.add(travelerId);
+        assertThat(service.searchOpenTrips(null, null)).isEmpty();
+    }
+
+    @Test
+    void expireUnpaidCorridorBookingsCancelsOrderAndReleasesSlot() {
+        TravelerTripResponse trip = service.createTrip(travelerId, new CreateTravelerTripRequest(
+                ttuId, "Takoradi", "Accra", "Takoradi VIP", "Circle VIP",
+                now.plusSeconds(7200), ParcelSize.SMALL_BOX, 1, 4_000L, "VIP"
+        ));
+        OrderCreatedResponse booking = service.bookTrip(trip.id(), senderId, new BookCorridorTripRequest(
+                "Ama Accra", "+233249000333", "Documents", ParcelSize.ENVELOPE, true
+        ));
+        assertThat(trips.get(trip.id()).getStatus()).isEqualTo(TravelerTripStatus.FULL);
+        assertThat(trips.get(trip.id()).getAvailableSlots()).isZero();
+
+        orders.get(booking.order().id()).setCreatedAtForTest(now.minusSeconds(31 * 60L));
+        int expired = service.expireUnpaidCorridorBookings();
+        assertThat(expired).isEqualTo(1);
+        assertThat(orders.get(booking.order().id()).getStatus()).isEqualTo(OrderStatus.CANCELLED);
+        assertThat(trips.get(trip.id()).getStatus()).isEqualTo(TravelerTripStatus.OPEN);
+        assertThat(trips.get(trip.id()).getAvailableSlots()).isEqualTo(1);
     }
 }

@@ -14,6 +14,7 @@ import com.digiyac.core.geo.NearbyRunner;
 import com.digiyac.core.geo.RunnerPresencePort;
 import com.digiyac.core.identity.IdentityFacade;
 import com.digiyac.core.identity.RunnerEligibility;
+import com.digiyac.core.identity.RunnerKycRevokedEvent;
 import com.digiyac.core.identity.TransportMode;
 import com.digiyac.core.identity.UserSummary;
 import com.digiyac.core.wallet.WalletFacade;
@@ -241,5 +242,23 @@ class DispatchServiceTest {
         assertThat(pushedOffers).hasSize(4);
         assertThat(pushedOffers.getLast().runnerId()).isEqualTo(runner4);
         assertThat(dispatchService.listActiveOffersForRunner(runner4)).hasSize(1);
+    }
+
+    @Test
+    void kycRevocationEvictsCourierPresenceAndActiveOffersImmediately() {
+        UUID runner = UUID.randomUUID();
+        dispatchService.goOnline(runner, new RunnerPresenceRequest(ttuId, 4.9075, -1.7555));
+        dispatchService.onOrderReadyForDispatch(new OrderReadyForDispatchEvent(
+                UUID.randomUUID(), "DGY-REV123", ttuId, UUID.randomUUID(),
+                "TTU Gate", "Ahanta Hall", "Docs",
+                4.9075, -1.7555, 250.0, PaymentMode.ESCROW, 650L
+        ));
+        assertThat(dispatchService.getPresence(runner, ttuId).online()).isTrue();
+        assertThat(dispatchService.listActiveOffersForRunner(runner)).hasSize(1);
+
+        dispatchService.onRunnerKycRevoked(new RunnerKycRevokedEvent(runner, ttuId));
+
+        assertThat(dispatchService.getPresence(runner, ttuId).online()).isFalse();
+        assertThat(dispatchService.listActiveOffersForRunner(runner)).isEmpty();
     }
 }

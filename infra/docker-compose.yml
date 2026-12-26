@@ -4,7 +4,7 @@ services:
     container_name: digiyac-postgres
     restart: unless-stopped
     ports:
-      - "${POSTGRES_HOST_PORT:-5433}:5432"
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-digiyac}
       POSTGRES_USER: ${POSTGRES_USER:-digiyac}
@@ -23,12 +23,14 @@ services:
     container_name: digiyac-redis
     restart: unless-stopped
     ports:
-      - "6379:6379"
-    command: ["redis-server", "--appendonly", "yes"]
+      - "127.0.0.1:6379:6379"
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-digiyac_local_redis}
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:-digiyac_local_redis}"]
     volumes:
       - digiyac_redisdata:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -48,6 +50,8 @@ services:
     ports:
       - "8080:8080"
     environment:
+      SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:-local}
+      SPRINGDOC_ENABLED: ${SPRINGDOC_ENABLED:-true}
       POSTGRES_HOST: postgres
       POSTGRES_PORT: 5432
       POSTGRES_DB: ${POSTGRES_DB:-digiyac}
@@ -55,6 +59,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-digiyac_local_dev}
       REDIS_HOST: redis
       REDIS_PORT: 6379
+      SPRING_DATA_REDIS_PASSWORD: ${REDIS_PASSWORD:-digiyac_local_redis}
       SERVER_PORT: 8080
       JWT_SECRET: ${JWT_SECRET:-change-this-to-a-long-random-256-bit-secret-in-local-dev}
       SUPER_ADMIN_EMAIL: ${SUPER_ADMIN_EMAIL:-lead@digiyac.local}

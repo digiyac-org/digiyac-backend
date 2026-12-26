@@ -1,6 +1,7 @@
 package com.digiyac.core.delivery.service;
 
 import com.digiyac.core.common.DomainException;
+import com.digiyac.core.common.ImageUrlValidator;
 import com.digiyac.core.common.Money;
 import com.digiyac.core.delivery.FulfillmentMode;
 import com.digiyac.core.delivery.OrderStatus;
@@ -85,7 +86,7 @@ public class DeliveryService implements DeliveryDispatchPort {
                 passwordEncoder,
                 eventPublisher,
                 null,
-                true,
+                false,
                 10L,
                 30L,
                 Clock.systemUTC()
@@ -306,6 +307,14 @@ public class DeliveryService implements DeliveryDispatchPort {
                 }
                 fresh.cancel();
                 orderRepository.saveAndFlush(fresh);
+                if (fresh.getPaymentMode() == PaymentMode.ESCROW
+                        && settlementPort.refundEscrowIfLocked(
+                                fresh.getId(),
+                                fresh.getRequesterId(),
+                                Money.ofMinor(fresh.getDeliveryFeeMinor(), fresh.getCurrency()))) {
+                    fresh.markRefunded();
+                    orderRepository.saveAndFlush(fresh);
+                }
                 return true;
             });
         } catch (ObjectOptimisticLockingFailureException | DomainException ex) {
@@ -337,6 +346,11 @@ public class DeliveryService implements DeliveryDispatchPort {
         if (runnerId.equals(order.getRequesterId())) {
             throw DomainException.forbidden("Courier cannot accept their own delivery order");
         }
+        if (order.getPaymentMode() == PaymentMode.PAY_ON_DELIVERY
+                && settlementPort.isCourierBlockedFromCashOrders(runnerId, order.getCurrency())) {
+            throw DomainException.forbidden(
+                    "Cash deliveries are locked until your outstanding commission balance is settled");
+        }
 
         order.assignRunner(runnerId);
         DeliveryOrderEntity saved = orderRepository.save(order);
@@ -352,13 +366,20 @@ public class DeliveryService implements DeliveryDispatchPort {
         return DeliveryOrderResponse.from(orderRepository.save(order));
     }
 
-    @Transactional
+    @Transactional(noRollbackFor = {IllegalArgumentException.class, DomainException.class})
     public DeliveryOrderResponse confirmPickup(UUID orderId, UUID runnerId, ConfirmPickupRequest request) {
         DeliveryOrderEntity order = requireAssignedRunnerOrder(orderId, runnerId);
+        String validatedPhotoUrl = ImageUrlValidator.validate(request.pickupPhotoUrl(), "pickupPhotoUrl");
+        if (order.getStatus() != OrderStatus.ARRIVED_PICKUP) {
+            throw DomainException.conflict("Runner must arrive at pickup before confirming pickup");
+        }
+        order.ensureOtpAttemptsNotLocked();
         if (!passwordEncoder.matches(request.pickupCode(), order.getPickupCodeHash())) {
+            order.recordFailedOtpAttempt();
+            orderRepository.save(order);
             throw new IllegalArgumentException("Invalid pickup code");
         }
-        order.markPickedUp(request.pickupPhotoUrl().trim());
+        order.markPickedUp(validatedPhotoUrl);
         return DeliveryOrderResponse.from(orderRepository.save(order));
     }
 
@@ -420,6 +441,13 @@ public class DeliveryService implements DeliveryDispatchPort {
             throw DomainException.forbidden("Only the requester or an admin can cancel this order");
         }
         order.cancel();
+        if (order.getPaymentMode() == PaymentMode.ESCROW
+                && settlementPort.refundEscrowIfLocked(
+                        order.getId(),
+                        order.getRequesterId(),
+                        Money.ofMinor(order.getDeliveryFeeMinor(), order.getCurrency()))) {
+            order.markRefunded();
+        }
         DeliveryOrderEntity saved = orderRepository.save(order);
         eventPublisher.publishEvent(new OrderCancelledEvent(saved.getId()));
         return DeliveryOrderResponse.from(saved);
@@ -464,6 +492,7 @@ public class DeliveryService implements DeliveryDispatchPort {
         if (!runnerId.equals(order.getRunnerId())) {
             throw DomainException.forbidden("Only the assigned courier can perform this action");
         }
+        identityFacade.verifyEligibleRunner(runnerId, order.getUniversityId());
         return order;
     }
 

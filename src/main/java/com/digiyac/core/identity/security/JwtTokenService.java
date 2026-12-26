@@ -7,6 +7,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Service;
 
 import javax.crypto.Mac;
@@ -16,6 +17,7 @@ import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -28,6 +30,7 @@ import java.util.UUID;
 public class JwtTokenService {
 
     private static final String HMAC_ALG = "HmacSHA256";
+    private static final String DEFAULT_DEV_SECRET = "change-this-to-a-long-random-256-bit-secret-in-local-dev";
     private static final Base64.Encoder URL_ENCODER = Base64.getUrlEncoder().withoutPadding();
     private static final Base64.Decoder URL_DECODER = Base64.getUrlDecoder();
     private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {};
@@ -41,12 +44,35 @@ public class JwtTokenService {
     public JwtTokenService(
             @Value("${digiyac.security.jwt.secret}") String secret,
             @Value("${digiyac.security.jwt.access-ttl-seconds:3600}") long accessTtlSeconds,
-            ObjectMapper objectMapper
+            ObjectMapper objectMapper,
+            Environment environment
     ) {
-        this(secret, accessTtlSeconds, objectMapper, Clock.systemUTC());
+        this(secret, accessTtlSeconds, objectMapper, Clock.systemUTC(), environment);
+    }
+
+    public JwtTokenService(String secret, long accessTtlSeconds, ObjectMapper objectMapper) {
+        this(secret, accessTtlSeconds, objectMapper, Clock.systemUTC(), null);
     }
 
     public JwtTokenService(String secret, long accessTtlSeconds, ObjectMapper objectMapper, Clock clock) {
+        this(secret, accessTtlSeconds, objectMapper, clock, null);
+    }
+
+    public JwtTokenService(
+            String secret,
+            long accessTtlSeconds,
+            ObjectMapper objectMapper,
+            Clock clock,
+            Environment environment
+    ) {
+        if (environment != null) {
+            boolean isDevOrTest = Arrays.stream(environment.getActiveProfiles())
+                    .anyMatch(profile -> "local".equalsIgnoreCase(profile) || "test".equalsIgnoreCase(profile));
+            if (!isDevOrTest && (secret == null || secret.isBlank() || DEFAULT_DEV_SECRET.equals(secret.trim()))) {
+                throw new IllegalStateException(
+                        "Production startup blocked: JWT_SECRET must be set to a unique high-entropy secret");
+            }
+        }
         if (secret == null || secret.getBytes(StandardCharsets.UTF_8).length < 32) {
             throw new IllegalArgumentException("JWT secret must be at least 32 bytes");
         }
@@ -72,7 +98,6 @@ public class JwtTokenService {
         if (user.universityId() != null) {
             payload.put("uid", user.universityId().toString());
         }
-        payload.put("phone", user.phone());
         payload.put("iat", iat);
         payload.put("exp", exp);
 
@@ -119,9 +144,8 @@ public class JwtTokenService {
             UserRole role = UserRole.valueOf(String.valueOf(claims.get("role")));
             Object rawUid = claims.get("uid");
             UUID universityId = rawUid != null ? UUID.fromString(String.valueOf(rawUid)) : null;
-            String phone = String.valueOf(claims.get("phone"));
 
-            return new AuthenticatedUser(userId, role, universityId, phone);
+            return new AuthenticatedUser(userId, role, universityId, "");
         } catch (DomainException ex) {
             throw ex;
         } catch (Exception ex) {

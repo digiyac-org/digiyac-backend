@@ -1,6 +1,7 @@
 package com.digiyac.core.delivery;
 
 import com.digiyac.core.common.DomainException;
+import com.digiyac.core.common.Money;
 import com.digiyac.core.delivery.dto.CompleteDeliveryRequest;
 import com.digiyac.core.delivery.dto.ConfirmPickupRequest;
 import com.digiyac.core.delivery.dto.CreateDeliveryOrderRequest;
@@ -15,6 +16,7 @@ import com.digiyac.core.delivery.repository.DeliveryOrderRepository;
 import com.digiyac.core.delivery.service.DefaultDeliveryPricingAdapter;
 import com.digiyac.core.delivery.service.DeliveryService;
 import com.digiyac.core.identity.AccountTier;
+import com.digiyac.core.identity.AuthenticatedUser;
 import com.digiyac.core.identity.IdentityFacade;
 import com.digiyac.core.identity.RunnerEligibility;
 import com.digiyac.core.identity.TransportMode;
@@ -52,6 +54,10 @@ class DeliveryServiceTest {
     private Set<UUID> failOnSaveAndFlushIds;
     private List<Object> publishedEvents;
     private List<UUID> settledOrderIds;
+    private Set<UUID> lockedEscrowOrderIds;
+    private List<UUID> refundedOrderIds;
+    private Set<UUID> cashBlockedRunnerIds;
+    private boolean runnerSuspended;
     private DeliveryOrderRepository orderRepository;
     private IdentityFacade identityFacade;
     private DeliverySettlementPort settlementPort;
@@ -67,6 +73,10 @@ class DeliveryServiceTest {
         failOnSaveAndFlushIds = new HashSet<>();
         publishedEvents = new ArrayList<>();
         settledOrderIds = new ArrayList<>();
+        lockedEscrowOrderIds = new HashSet<>();
+        refundedOrderIds = new ArrayList<>();
+        cashBlockedRunnerIds = new HashSet<>();
+        runnerSuspended = false;
 
         orderRepository = (DeliveryOrderRepository) Proxy.newProxyInstance(
                 DeliveryOrderRepository.class.getClassLoader(),
@@ -126,11 +136,33 @@ class DeliveryServiceTest {
                 if (!id.equals(runnerId)) {
                     throw DomainException.forbidden("Runner KYC is not approved");
                 }
+                if (runnerSuspended) {
+                    throw DomainException.forbidden("Runner account is suspended");
+                }
                 return new RunnerEligibility(id, uniId, 1, TransportMode.BICYCLE);
             }
         };
 
-        settlementPort = (orderId, rId, mode, fee, bps) -> settledOrderIds.add(orderId);
+        settlementPort = new DeliverySettlementPort() {
+            @Override
+            public void settleCompletedOrder(UUID orderId, UUID rId, PaymentMode mode, Money fee, int bps) {
+                settledOrderIds.add(orderId);
+            }
+
+            @Override
+            public boolean refundEscrowIfLocked(UUID orderId, UUID requesterId, Money deliveryFee) {
+                if (lockedEscrowOrderIds.remove(orderId)) {
+                    refundedOrderIds.add(orderId);
+                    return true;
+                }
+                return false;
+            }
+
+            @Override
+            public boolean isCourierBlockedFromCashOrders(UUID rId, String currency) {
+                return cashBlockedRunnerIds.contains(rId);
+            }
+        };
 
         deliveryService = new DeliveryService(
                 orderRepository,
@@ -220,7 +252,19 @@ class DeliveryServiceTest {
 
     @Test
     void payEscrowAsRequesterTransitionsToSearchingAndPublishesDispatchEvent() {
-        OrderCreatedResponse created = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+        DeliveryService sandboxService = new DeliveryService(
+                orderRepository,
+                identityFacade,
+                new DefaultDeliveryPricingAdapter(),
+                settlementPort,
+                new BCryptPasswordEncoder(),
+                publishedEvents::add,
+                true,
+                10L,
+                30L,
+                Clock.systemUTC()
+        );
+        OrderCreatedResponse created = sandboxService.createOrder(senderId, new CreateDeliveryOrderRequest(
                 campusId, null, null,
                 "Library", "Hostel A",
                 6.5179, 3.3967, 6.5194, 3.3988,
@@ -231,7 +275,7 @@ class DeliveryServiceTest {
         assertThat(created.order().status()).isEqualTo(OrderStatus.AWAITING_PAYMENT);
         assertThat(publishedEvents).isEmpty();
 
-        DeliveryOrderResponse paid = deliveryService.payEscrowAsRequester(orderId, senderId);
+        DeliveryOrderResponse paid = sandboxService.payEscrowAsRequester(orderId, senderId);
         assertThat(paid.status()).isEqualTo(OrderStatus.SEARCHING_RUNNER);
         assertThat(publishedEvents)
                 .hasSize(1)
@@ -243,7 +287,19 @@ class DeliveryServiceTest {
 
     @Test
     void payEscrowAsRequesterRejectsDifferentUserDisabledSandboxOrNonOnDemandOrder() {
-        OrderCreatedResponse created = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+        DeliveryService sandboxService = new DeliveryService(
+                orderRepository,
+                identityFacade,
+                new DefaultDeliveryPricingAdapter(),
+                settlementPort,
+                new BCryptPasswordEncoder(),
+                publishedEvents::add,
+                true,
+                10L,
+                30L,
+                Clock.systemUTC()
+        );
+        OrderCreatedResponse created = sandboxService.createOrder(senderId, new CreateDeliveryOrderRequest(
                 campusId, null, null,
                 "Library", "Hostel A",
                 6.5179, 3.3967, 6.5194, 3.3988,
@@ -253,27 +309,15 @@ class DeliveryServiceTest {
         UUID orderId = created.order().id();
         UUID otherUserId = UUID.randomUUID();
 
-        assertThatThrownBy(() -> deliveryService.payEscrowAsRequester(orderId, otherUserId))
+        assertThatThrownBy(() -> sandboxService.payEscrowAsRequester(orderId, otherUserId))
                 .isInstanceOf(DomainException.class)
                 .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.FORBIDDEN))
                 .hasMessageContaining("requester");
         assertThat(orders.get(orderId).getStatus()).isEqualTo(OrderStatus.AWAITING_PAYMENT);
         assertThat(publishedEvents).isEmpty();
 
-        DeliveryService disabledService = new DeliveryService(
-                orderRepository,
-                identityFacade,
-                new DefaultDeliveryPricingAdapter(),
-                settlementPort,
-                new BCryptPasswordEncoder(),
-                publishedEvents::add,
-                false,
-                10L,
-                30L,
-                Clock.systemUTC()
-        );
-
-        assertThatThrownBy(() -> disabledService.payEscrowAsRequester(orderId, senderId))
+        // 6-arg constructor must fail closed with sandboxCheckoutEnabled = false
+        assertThatThrownBy(() -> deliveryService.payEscrowAsRequester(orderId, senderId))
                 .isInstanceOf(DomainException.class)
                 .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.FORBIDDEN))
                 .hasMessageContaining("disabled");
@@ -281,7 +325,7 @@ class DeliveryServiceTest {
         assertThat(publishedEvents).isEmpty();
 
         orders.get(orderId).attachCorridorTrip(UUID.randomUUID(), ParcelSize.SMALL_BOX, runnerId);
-        assertThatThrownBy(() -> deliveryService.payEscrowAsRequester(orderId, senderId))
+        assertThatThrownBy(() -> sandboxService.payEscrowAsRequester(orderId, senderId))
                 .isInstanceOf(DomainException.class)
                 .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.CONFLICT))
                 .hasMessageContaining("on-demand");
@@ -303,7 +347,7 @@ class DeliveryServiceTest {
         // Simulate order created at T=0 (12 minutes ago) and paid at T=12m (now)
         Instant t12 = Instant.now();
         orders.get(orderId).setCreatedAtForTest(t12.minusSeconds(12 * 60L));
-        deliveryService.payEscrowAsRequester(orderId, senderId);
+        deliveryService.confirmEscrowPayment(orderId);
         publishedEvents.clear();
 
         // At T=13m (1 minute after payment, 13 minutes after creation): must NOT expire
@@ -477,5 +521,120 @@ class DeliveryServiceTest {
                 .isInstanceOf(DomainException.class)
                 .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.CONFLICT))
                 .hasMessageContaining("Corridor trip");
+    }
+
+    @Test
+    void acceptOrderBlocksCashBlockedCourierForCashDeliveryOnlyAndEnforcesPickupPinLockoutAndDropoffArrival() {
+        OrderCreatedResponse cashOrder = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "Main Gate", "Hostel C",
+                6.5179, 3.3967, 6.5180, 3.3968,
+                "Kojo", "+233249990001", "Lunch",
+                PaymentMode.PAY_ON_DELIVERY
+        ));
+        cashBlockedRunnerIds.add(runnerId);
+
+        assertThatThrownBy(() -> deliveryService.acceptOrder(cashOrder.order().id(), runnerId))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.FORBIDDEN))
+                .hasMessageContaining("Cash deliveries are locked");
+
+        OrderCreatedResponse escrowOrder = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "Library", "Hostel Z",
+                6.5179, 3.3967, 6.5180, 3.3968,
+                "Abena", "+233249990002", "Notes",
+                PaymentMode.ESCROW
+        ));
+        UUID orderId = escrowOrder.order().id();
+        deliveryService.confirmEscrowPayment(orderId);
+        deliveryService.acceptOrder(orderId, runnerId);
+        deliveryService.arriveAtPickup(orderId, runnerId, new GeoLocationRequest(6.5179, 3.3967));
+
+        assertThatThrownBy(() -> deliveryService.confirmPickup(
+                orderId, runnerId, new ConfirmPickupRequest("javascript:alert(1)", escrowOrder.pickupCode())))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        String wrongPickupPin = escrowOrder.pickupCode().equals("0000") ? "9999" : "0000";
+        for (int i = 0; i < 5; i++) {
+            assertThatThrownBy(() -> deliveryService.confirmPickup(
+                    orderId, runnerId, new ConfirmPickupRequest("https://cdn.digiyac.gh/p.jpg", wrongPickupPin)))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(() -> deliveryService.confirmPickup(
+                orderId, runnerId, new ConfirmPickupRequest("https://cdn.digiyac.gh/p.jpg", escrowOrder.pickupCode())))
+                .isInstanceOf(DomainException.class)
+                .hasMessageContaining("locked");
+
+        // Fresh order proves completeDelivery requires arriveAtDropoff and blocks suspended runners
+        OrderCreatedResponse fresh = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "Library", "Hostel Y",
+                6.5179, 3.3967, 6.5180, 3.3968,
+                "Abena", "+233249990003", "Book",
+                PaymentMode.ESCROW
+        ));
+        UUID freshId = fresh.order().id();
+        deliveryService.confirmEscrowPayment(freshId);
+        deliveryService.acceptOrder(freshId, runnerId);
+        deliveryService.arriveAtPickup(freshId, runnerId, new GeoLocationRequest(6.5179, 3.3967));
+        deliveryService.confirmPickup(freshId, runnerId, new ConfirmPickupRequest("https://cdn.digiyac.gh/p.jpg", fresh.pickupCode()));
+
+        assertThatThrownBy(() -> deliveryService.completeDelivery(
+                freshId, runnerId, new CompleteDeliveryRequest(fresh.deliveryOtp())))
+                .isInstanceOf(DomainException.class)
+                .hasMessageContaining("drop-off");
+
+        runnerSuspended = true;
+        assertThatThrownBy(() -> deliveryService.arriveAtDropoff(
+                freshId, runnerId, new GeoLocationRequest(6.5180, 3.3968)))
+                .isInstanceOf(DomainException.class)
+                .hasMessageContaining("suspended");
+    }
+
+    @Test
+    void cancelAndExpireRefundLockedEscrowAndMarkOrderRefunded() {
+        OrderCreatedResponse lockedCancel = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "Main Gate", "Hostel 1",
+                6.5179, 3.3967, 6.5185, 3.3972,
+                "Ama", "+233241110001", "Parcel A",
+                PaymentMode.ESCROW
+        ));
+        UUID cancelId = lockedCancel.order().id();
+        deliveryService.confirmEscrowPayment(cancelId);
+        lockedEscrowOrderIds.add(cancelId);
+
+        DeliveryOrderResponse cancelled = deliveryService.cancelOrder(
+                cancelId, new AuthenticatedUser(senderId, UserRole.CUSTOMER, campusId, "+233240000000"));
+        assertThat(cancelled.status()).isEqualTo(OrderStatus.REFUNDED);
+        assertThat(refundedOrderIds).contains(cancelId);
+
+        OrderCreatedResponse lockedExpire = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "Main Gate", "Hostel 2",
+                6.5179, 3.3967, 6.5185, 3.3972,
+                "Yaw", "+233241110002", "Parcel B",
+                PaymentMode.ESCROW
+        ));
+        UUID expireId = lockedExpire.order().id();
+        deliveryService.confirmEscrowPayment(expireId);
+        lockedEscrowOrderIds.add(expireId);
+
+        DeliveryService later = new DeliveryService(
+                orderRepository,
+                identityFacade,
+                new DefaultDeliveryPricingAdapter(),
+                settlementPort,
+                new BCryptPasswordEncoder(),
+                publishedEvents::add,
+                false,
+                10L,
+                30L,
+                Clock.fixed(Instant.now().plusSeconds(15 * 60L), ZoneOffset.UTC)
+        );
+        assertThat(later.expireStaleOrders()).isEqualTo(1);
+        assertThat(orders.get(expireId).getStatus()).isEqualTo(OrderStatus.REFUNDED);
+        assertThat(refundedOrderIds).contains(expireId);
     }
 }

@@ -2,7 +2,10 @@ package com.digiyac.core.dispatch.config;
 
 import com.digiyac.core.common.DomainException;
 import com.digiyac.core.identity.AuthenticatedUser;
+import com.digiyac.core.identity.IdentityFacade;
+import com.digiyac.core.identity.UserSummary;
 import com.digiyac.core.identity.security.JwtTokenService;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpHeaders;
 import org.springframework.messaging.Message;
@@ -20,22 +23,33 @@ import org.springframework.web.socket.config.annotation.StompEndpointRegistry;
 import org.springframework.web.socket.config.annotation.WebSocketMessageBrokerConfigurer;
 
 import java.util.List;
+import java.util.UUID;
 
 @Configuration
 @EnableWebSocketMessageBroker
 public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
 
     private static final String BEARER_PREFIX = "Bearer ";
+    private static final String ALLOWED_OFFERS_DESTINATION = "/user/queue/offers";
 
     private final JwtTokenService jwtTokenService;
+    private final IdentityFacade identityFacade;
+    private final List<String> allowedOrigins;
 
-    public WebSocketConfig(JwtTokenService jwtTokenService) {
+    public WebSocketConfig(
+            JwtTokenService jwtTokenService,
+            IdentityFacade identityFacade,
+            @Value("${digiyac.cors.allowed-origins:http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174}")
+            List<String> allowedOrigins
+    ) {
         this.jwtTokenService = jwtTokenService;
+        this.identityFacade = identityFacade;
+        this.allowedOrigins = allowedOrigins;
     }
 
     @Override
     public void registerStompEndpoints(StompEndpointRegistry registry) {
-        registry.addEndpoint("/ws").setAllowedOriginPatterns("*");
+        registry.addEndpoint("/ws").setAllowedOrigins(allowedOrigins.toArray(String[]::new));
     }
 
     @Override
@@ -47,26 +61,68 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
 
     @Override
     public void configureClientInboundChannel(ChannelRegistration registration) {
-        registration.interceptors(new ChannelInterceptor() {
+        registration.interceptors(createInboundChannelInterceptor());
+    }
+
+    ChannelInterceptor createInboundChannelInterceptor() {
+        return new ChannelInterceptor() {
             @Override
             public Message<?> preSend(Message<?> message, MessageChannel channel) {
                 StompHeaderAccessor accessor = MessageHeaderAccessor.getAccessor(message, StompHeaderAccessor.class);
-                if (accessor != null && StompCommand.CONNECT.equals(accessor.getCommand())) {
+                if (accessor == null || accessor.getCommand() == null) {
+                    return message;
+                }
+                StompCommand command = accessor.getCommand();
+                if (StompCommand.CONNECT.equals(command)) {
                     String authHeader = accessor.getFirstNativeHeader(HttpHeaders.AUTHORIZATION);
                     if (authHeader == null || !authHeader.startsWith(BEARER_PREFIX)) {
                         throw DomainException.unauthorized("Missing Bearer token on WebSocket CONNECT");
                     }
                     String token = authHeader.substring(BEARER_PREFIX.length()).trim();
-                    AuthenticatedUser user = jwtTokenService.parseAndVerify(token);
+                    AuthenticatedUser tokenUser = jwtTokenService.parseAndVerify(token);
+                    UserSummary activeUser = requireActiveUser(tokenUser.userId());
                     var principal = new UsernamePasswordAuthenticationToken(
-                            user.userId().toString(),
+                            activeUser.id().toString(),
                             null,
-                            List.of(new SimpleGrantedAuthority("ROLE_" + user.role().name()))
+                            List.of(new SimpleGrantedAuthority("ROLE_" + activeUser.role().name()))
                     );
                     accessor.setUser(principal);
+                } else if (StompCommand.SUBSCRIBE.equals(command)) {
+                    if (accessor.getUser() == null) {
+                        throw DomainException.unauthorized("Authentication required for WebSocket SUBSCRIBE");
+                    }
+                    UUID userId = parsePrincipalUserId(accessor.getUser().getName());
+                    requireActiveUser(userId);
+                    if (!ALLOWED_OFFERS_DESTINATION.equals(accessor.getDestination())) {
+                        throw DomainException.forbidden("Subscription to this destination is not permitted");
+                    }
+                } else if (StompCommand.SEND.equals(command)) {
+                    if (accessor.getUser() == null) {
+                        throw DomainException.unauthorized("Authentication required for WebSocket SEND");
+                    }
+                    String destination = accessor.getDestination();
+                    if (destination == null || !destination.startsWith("/app/")) {
+                        throw DomainException.forbidden("Direct broker SEND is not allowed");
+                    }
                 }
                 return message;
             }
-        });
+        };
+    }
+
+    private UserSummary requireActiveUser(UUID userId) {
+        UserSummary activeUser = identityFacade.requireActiveUser(userId);
+        if (activeUser == null || activeUser.suspended()) {
+            throw DomainException.forbidden("User account is suspended");
+        }
+        return activeUser;
+    }
+
+    private static UUID parsePrincipalUserId(String principalName) {
+        try {
+            return UUID.fromString(principalName);
+        } catch (RuntimeException ex) {
+            throw DomainException.unauthorized("Invalid WebSocket principal");
+        }
     }
 }
