@@ -101,7 +101,7 @@ public class DeliveryService implements DeliveryDispatchPort {
             PasswordEncoder passwordEncoder,
             ApplicationEventPublisher eventPublisher,
             PlatformTransactionManager transactionManager,
-            @Value("${digiyac.payments.sandbox-checkout-enabled:true}") boolean sandboxCheckoutEnabled,
+            @Value("${digiyac.payments.sandbox-checkout-enabled:false}") boolean sandboxCheckoutEnabled,
             @Value("${digiyac.dispatch.search-timeout-minutes:10}") long searchTimeoutMinutes,
             @Value("${digiyac.dispatch.payment-timeout-minutes:30}") long paymentTimeoutMinutes
     ) {
@@ -231,12 +231,14 @@ public class DeliveryService implements DeliveryDispatchPort {
         return new OrderCreatedResponse(DeliveryOrderResponse.from(saved), pickupCode, deliveryOtp);
     }
 
-    @Transactional
+    @Transactional(noRollbackFor = DomainException.class)
     public DeliveryOrderResponse confirmEscrowPayment(UUID orderId) {
         DeliveryOrderEntity order = requireOrder(orderId);
         order.confirmEscrowPayment();
         DeliveryOrderEntity saved = orderRepository.save(order);
-        publishReadyForDispatch(saved);
+        if (saved.getStatus() == OrderStatus.SEARCHING_RUNNER) {
+            publishReadyForDispatch(saved);
+        }
         return DeliveryOrderResponse.from(saved);
     }
 
@@ -327,6 +329,9 @@ public class DeliveryService implements DeliveryDispatchPort {
     @Transactional
     public DeliveryOrderResponse acceptOrder(UUID orderId, UUID runnerId) {
         DeliveryOrderEntity order = requireOrder(orderId);
+        if (order.getFulfillmentMode() == FulfillmentMode.CORRIDOR_TRIP) {
+            throw DomainException.conflict("Corridor trip orders are already assigned to the traveler");
+        }
         identityFacade.verifyEligibleRunner(runnerId, order.getUniversityId());
 
         if (runnerId.equals(order.getRequesterId())) {

@@ -7,6 +7,7 @@ import com.digiyac.core.payment.config.PaystackProperties;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -29,6 +30,7 @@ public class PaystackRestClient implements PaystackClient {
     private final PaystackProperties properties;
     private final RestClient restClient;
 
+    @Autowired
     public PaystackRestClient(PaystackProperties properties) {
         this.properties = properties;
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
@@ -40,6 +42,11 @@ public class PaystackRestClient implements PaystackClient {
                 .requestFactory(factory)
                 .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
                 .build();
+    }
+
+    public PaystackRestClient(PaystackProperties properties, RestClient restClient) {
+        this.properties = properties;
+        this.restClient = restClient;
     }
 
     @Override
@@ -187,8 +194,8 @@ public class PaystackRestClient implements PaystackClient {
             return unwrapData(root, path);
         } catch (RestClientResponseException ex) {
             log.warn("Paystack POST {} failed with status {}", path, ex.getStatusCode().value());
-            if (ex.getStatusCode().is5xxServerError()) {
-                throw new PaystackAmbiguousException("Payment provider returned server error (HTTP " + ex.getStatusCode().value() + "); verify status before retrying");
+            if (ex.getStatusCode().is5xxServerError() || ex.getStatusCode().value() == 408) {
+                throw new PaystackAmbiguousException("Payment provider returned server error or timeout (HTTP " + ex.getStatusCode().value() + "); verify status before retrying");
             }
             throw DomainException.conflict("Payment provider rejected request: " + extractErrorMessage(ex));
         } catch (RestClientException ex) {
@@ -208,8 +215,8 @@ public class PaystackRestClient implements PaystackClient {
             return unwrapData(root, path);
         } catch (RestClientResponseException ex) {
             log.warn("Paystack GET {} failed with status {}", path, ex.getStatusCode().value());
-            if (ex.getStatusCode().is5xxServerError()) {
-                throw new PaystackAmbiguousException("Payment verification temporarily unavailable (HTTP " + ex.getStatusCode().value() + ")");
+            if (ex.getStatusCode().is5xxServerError() || ex.getStatusCode().value() == 408) {
+                throw new PaystackAmbiguousException("Payment verification temporarily unavailable or timed out (HTTP " + ex.getStatusCode().value() + ")");
             }
             throw DomainException.conflict("Payment verification failed: " + extractErrorMessage(ex));
         } catch (RestClientException ex) {

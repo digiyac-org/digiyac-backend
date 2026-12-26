@@ -26,8 +26,12 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.security.SecureRandom;
 import java.util.List;
@@ -52,6 +56,7 @@ public class PaystackPaymentService {
     private final DeliveryService deliveryService;
     private final PayoutService payoutService;
     private final ObjectMapper objectMapper;
+    private final TransactionTemplate requiresNewTxTemplate;
 
     public PaystackPaymentService(
             PaymentTransactionRepository paymentRepository,
@@ -65,6 +70,35 @@ public class PaystackPaymentService {
             PayoutService payoutService,
             ObjectMapper objectMapper
     ) {
+        this(
+                paymentRepository,
+                webhookEventRepository,
+                paystackClient,
+                signatureVerifier,
+                properties,
+                identityFacade,
+                walletFacade,
+                deliveryService,
+                payoutService,
+                objectMapper,
+                null
+        );
+    }
+
+    @Autowired
+    public PaystackPaymentService(
+            PaymentTransactionRepository paymentRepository,
+            PaymentWebhookEventRepository webhookEventRepository,
+            PaystackClient paystackClient,
+            PaystackSignatureVerifier signatureVerifier,
+            PaystackProperties properties,
+            IdentityFacade identityFacade,
+            WalletFacade walletFacade,
+            DeliveryService deliveryService,
+            PayoutService payoutService,
+            ObjectMapper objectMapper,
+            PlatformTransactionManager transactionManager
+    ) {
         this.paymentRepository = paymentRepository;
         this.webhookEventRepository = webhookEventRepository;
         this.paystackClient = paystackClient;
@@ -75,6 +109,16 @@ public class PaystackPaymentService {
         this.deliveryService = deliveryService;
         this.payoutService = payoutService;
         this.objectMapper = objectMapper;
+        this.requiresNewTxTemplate = requiresNewTemplate(transactionManager);
+    }
+
+    private static TransactionTemplate requiresNewTemplate(PlatformTransactionManager transactionManager) {
+        if (transactionManager == null) {
+            return null;
+        }
+        TransactionTemplate template = new TransactionTemplate(transactionManager);
+        template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        return template;
     }
 
     @Transactional
@@ -98,6 +142,9 @@ public class PaystackPaymentService {
                 throw new IllegalArgumentException("deliveryOrderId is required for ORDER_ESCROW payments");
             }
             DeliveryOrderResponse order = deliveryService.getOrder(request.deliveryOrderId(), currentUser);
+            if (!currentUser.userId().equals(order.requesterId())) {
+                throw DomainException.forbidden("Only the order requester can fund escrow for this delivery");
+            }
             if (order.paymentMode() != PaymentMode.ESCROW) {
                 throw DomainException.conflict("Order does not use ESCROW payment mode");
             }
@@ -157,7 +204,7 @@ public class PaystackPaymentService {
             throw DomainException.forbidden("You do not have permission to verify this payment");
         }
 
-        if (tx.getStatus() == PaymentStatus.SUCCESS) {
+        if (tx.isSettled()) {
             return PaymentTransactionResponse.from(tx);
         }
 
@@ -181,7 +228,10 @@ public class PaystackPaymentService {
     }
 
     public PaymentTransactionResponse latestEscrowPaymentForOrder(UUID orderId, AuthenticatedUser currentUser) {
-        deliveryService.getOrder(orderId, currentUser);
+        DeliveryOrderResponse order = deliveryService.getOrder(orderId, currentUser);
+        if (!isOwnerOrAdmin(order.requesterId(), currentUser)) {
+            throw DomainException.forbidden("You do not have permission to view escrow payments for this order");
+        }
         PaymentTransactionEntity tx = paymentRepository
                 .findTopByDeliveryOrderIdAndPurposeOrderByCreatedAtDesc(orderId, PaymentPurpose.ORDER_ESCROW)
                 .orElseThrow(() -> DomainException.notFound("No escrow payment found for this order"));
@@ -208,25 +258,28 @@ public class PaystackPaymentService {
         String eventId = data.path("id").asText("").trim();
         String eventKey = eventType + ":" + (reference.isEmpty() ? eventId : reference) + ":" + eventId;
 
-        if (webhookEventRepository.findByEventKey(eventKey).isPresent()) {
-            return "DUPLICATE_IGNORED";
+        PaymentWebhookEventEntity existingEvent = webhookEventRepository.findByEventKey(eventKey).orElse(null);
+        if (existingEvent != null) {
+            String existingStatus = existingEvent.getProcessingStatus();
+            if ("PROCESSED".equalsIgnoreCase(existingStatus) || "IGNORED".equalsIgnoreCase(existingStatus)) {
+                return "DUPLICATE_IGNORED";
+            }
         }
 
-        PaymentWebhookEventEntity eventRecord = webhookEventRepository.save(
-                new PaymentWebhookEventEntity(eventKey, eventType, reference.isEmpty() ? null : reference, true, "RECEIVED"));
-
+        String outcomeStatus;
+        String outcomeMessage = null;
         try {
             switch (eventType) {
                 case "charge.success" -> {
                     if (!reference.isEmpty()) {
                         paymentRepository.findByReference(reference).ifPresent(tx -> {
-                            if (tx.getStatus() != PaymentStatus.SUCCESS) {
+                            if (!tx.isSettled()) {
                                 PaystackClient.VerifyTransactionResult verified = paystackClient.verifyTransaction(reference);
                                 applyVerificationResult(tx, verified);
                             }
                         });
                     }
-                    eventRecord.markProcessed("PROCESSED", null);
+                    outcomeStatus = "PROCESSED";
                 }
                 case "charge.failed" -> {
                     if (!reference.isEmpty()) {
@@ -234,13 +287,13 @@ public class PaystackPaymentService {
                                 tx.markFailed(data.path("gateway_response").asText("Charge failed"),
                                         data.path("gateway_response").asText(null)));
                     }
-                    eventRecord.markProcessed("PROCESSED", null);
+                    outcomeStatus = "PROCESSED";
                 }
                 case "transfer.success" -> {
                     if (!reference.isEmpty()) {
                         payoutService.handleTransferWebhookSuccess(reference, data.path("status").asText("success"));
                     }
-                    eventRecord.markProcessed("PROCESSED", null);
+                    outcomeStatus = "PROCESSED";
                 }
                 case "transfer.failed" -> {
                     if (!reference.isEmpty()) {
@@ -249,7 +302,7 @@ public class PaystackPaymentService {
                                 data.path("reason").asText("Transfer failed"),
                                 data.path("status").asText("failed"));
                     }
-                    eventRecord.markProcessed("PROCESSED", null);
+                    outcomeStatus = "PROCESSED";
                 }
                 case "transfer.reversed" -> {
                     if (!reference.isEmpty()) {
@@ -258,16 +311,22 @@ public class PaystackPaymentService {
                                 data.path("reason").asText("Transfer reversed"),
                                 data.path("status").asText("reversed"));
                     }
-                    eventRecord.markProcessed("PROCESSED", null);
+                    outcomeStatus = "PROCESSED";
                 }
-                default -> eventRecord.markProcessed("IGNORED", "Unhandled event type: " + eventType);
+                default -> {
+                    outcomeStatus = "IGNORED";
+                    outcomeMessage = "Unhandled event type: " + eventType;
+                }
             }
         } catch (Exception ex) {
-            eventRecord.markProcessed("FAILED", ex.getMessage());
-            webhookEventRepository.save(eventRecord);
+            upsertWebhookEventOutcomeInRequiresNew(eventKey, eventType, reference, "FAILED", ex.getMessage());
             throw ex;
         }
 
+        PaymentWebhookEventEntity eventRecord = existingEvent != null
+                ? existingEvent
+                : new PaymentWebhookEventEntity(eventKey, eventType, reference.isEmpty() ? null : reference, true, outcomeStatus);
+        eventRecord.markProcessed(outcomeStatus, outcomeMessage);
         webhookEventRepository.save(eventRecord);
         return eventRecord.getProcessingStatus();
     }
@@ -280,23 +339,21 @@ public class PaystackPaymentService {
 
         if ("success".equals(providerStatus)) {
             if (verified.amountMinor() != tx.getAmountMinor()) {
-                tx.markFailed("Amount mismatch detected", verified.gatewayResponse());
-                paymentRepository.save(tx);
+                persistFailedTransaction(tx, "Amount mismatch detected", verified.gatewayResponse());
                 throw DomainException.conflict("Verified payment amount does not match expected amount");
             }
             if (verified.currency() == null || !verified.currency().equalsIgnoreCase(tx.getCurrency())) {
-                tx.markFailed("Currency mismatch detected", verified.gatewayResponse());
-                paymentRepository.save(tx);
+                persistFailedTransaction(tx, "Currency mismatch detected", verified.gatewayResponse());
                 throw DomainException.conflict("Verified payment currency does not match expected currency");
             }
             if (verified.customerEmail() != null && !verified.customerEmail().equalsIgnoreCase(tx.getCustomerEmail())) {
-                tx.markFailed("Customer email mismatch detected", verified.gatewayResponse());
-                paymentRepository.save(tx);
+                persistFailedTransaction(tx, "Customer email mismatch detected", verified.gatewayResponse());
                 throw DomainException.conflict("Verified payment customer does not match expected customer");
             }
 
             Money money = Money.ofMinor(tx.getAmountMinor(), tx.getCurrency());
             LedgerReceipt receipt;
+            String gatewayResponse = verified.gatewayResponse();
             if (tx.getPurpose() == PaymentPurpose.WALLET_TOPUP) {
                 receipt = walletFacade.creditWalletTopUp(
                         "PAYSTACK_TOPUP:" + tx.getReference(),
@@ -311,19 +368,42 @@ public class PaystackPaymentService {
                 }
                 if (paymentRepository.existsByDeliveryOrderIdAndPurposeAndStatus(
                         orderId, PaymentPurpose.ORDER_ESCROW, PaymentStatus.SUCCESS)) {
-                    tx.markFailed("Duplicate escrow funding ignored", verified.gatewayResponse());
-                    paymentRepository.save(tx);
-                    throw DomainException.conflict("Order escrow is already funded");
+                    log.warn("Duplicate ORDER_ESCROW payment {} for already-funded order {}; crediting user {} wallet",
+                            tx.getReference(), orderId, tx.getUserId());
+                    receipt = walletFacade.creditWalletTopUp(
+                            "PAYSTACK_ESCROW_FALLBACK:" + tx.getReference(),
+                            tx.getId(),
+                            tx.getUserId(),
+                            money
+                    );
+                    gatewayResponse = appendFallbackNote(gatewayResponse, "Credited to wallet (duplicate escrow)");
+                    tx.markCreditedToWallet(verified.providerReference(), gatewayResponse, receipt.ledgerEntryId());
+                    return PaymentTransactionResponse.from(paymentRepository.save(tx));
+                } else {
+                    try {
+                        deliveryService.confirmEscrowPayment(orderId);
+                        receipt = walletFacade.lockOrderEscrow(
+                                "PAYSTACK_ESCROW:" + orderId,
+                                orderId,
+                                money
+                        );
+                    } catch (DomainException ex) {
+                        log.warn("ORDER_ESCROW payment {} succeeded after order {} left AWAITING_PAYMENT ({}); crediting user {} wallet",
+                                tx.getReference(), orderId, ex.getMessage(), tx.getUserId());
+                        receipt = walletFacade.creditWalletTopUp(
+                                "PAYSTACK_ESCROW_FALLBACK:" + tx.getReference(),
+                                tx.getId(),
+                                tx.getUserId(),
+                                money
+                        );
+                        gatewayResponse = appendFallbackNote(gatewayResponse, "Credited to wallet (order unavailable)");
+                        tx.markCreditedToWallet(verified.providerReference(), gatewayResponse, receipt.ledgerEntryId());
+                        return PaymentTransactionResponse.from(paymentRepository.save(tx));
+                    }
                 }
-                receipt = walletFacade.lockOrderEscrow(
-                        "PAYSTACK_ESCROW:" + orderId,
-                        orderId,
-                        money
-                );
-                deliveryService.confirmEscrowPayment(orderId);
             }
 
-            tx.markSuccess(verified.providerReference(), verified.gatewayResponse(), receipt.ledgerEntryId());
+            tx.markSuccess(verified.providerReference(), gatewayResponse, receipt.ledgerEntryId());
             return PaymentTransactionResponse.from(paymentRepository.save(tx));
         }
 
@@ -336,6 +416,60 @@ public class PaystackPaymentService {
         }
 
         return PaymentTransactionResponse.from(paymentRepository.save(tx));
+    }
+
+    private void persistFailedTransaction(PaymentTransactionEntity tx, String reason, String gatewayResponse) {
+        tx.markFailed(reason, gatewayResponse);
+        if (requiresNewTxTemplate == null) {
+            paymentRepository.save(tx);
+            return;
+        }
+        requiresNewTxTemplate.executeWithoutResult(status -> {
+            PaymentTransactionEntity fresh = paymentRepository.findByReference(tx.getReference()).orElse(tx);
+            fresh.markFailed(reason, gatewayResponse);
+            paymentRepository.saveAndFlush(fresh);
+        });
+    }
+
+    private void upsertWebhookEventOutcomeInRequiresNew(
+            String eventKey,
+            String eventType,
+            String reference,
+            String processingStatus,
+            String errorMessage
+    ) {
+        if (requiresNewTxTemplate == null) {
+            PaymentWebhookEventEntity record = webhookEventRepository.findByEventKey(eventKey)
+                    .orElseGet(() -> new PaymentWebhookEventEntity(
+                            eventKey,
+                            eventType,
+                            reference.isEmpty() ? null : reference,
+                            true,
+                            processingStatus
+                    ));
+            record.markProcessed(processingStatus, errorMessage);
+            webhookEventRepository.save(record);
+            return;
+        }
+        requiresNewTxTemplate.executeWithoutResult(status -> {
+            PaymentWebhookEventEntity fresh = webhookEventRepository.findByEventKey(eventKey)
+                    .orElseGet(() -> new PaymentWebhookEventEntity(
+                            eventKey,
+                            eventType,
+                            reference.isEmpty() ? null : reference,
+                            true,
+                            processingStatus
+                    ));
+            fresh.markProcessed(processingStatus, errorMessage);
+            webhookEventRepository.saveAndFlush(fresh);
+        });
+    }
+
+    private static String appendFallbackNote(String gatewayResponse, String note) {
+        if (gatewayResponse == null || gatewayResponse.isBlank()) {
+            return note;
+        }
+        return gatewayResponse + " | " + note;
     }
 
     private static boolean isOwnerOrAdmin(UUID ownerId, AuthenticatedUser user) {
