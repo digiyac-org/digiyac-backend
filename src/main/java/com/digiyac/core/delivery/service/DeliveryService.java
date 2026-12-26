@@ -2,6 +2,7 @@ package com.digiyac.core.delivery.service;
 
 import com.digiyac.core.common.DomainException;
 import com.digiyac.core.common.Money;
+import com.digiyac.core.delivery.FulfillmentMode;
 import com.digiyac.core.delivery.OrderStatus;
 import com.digiyac.core.delivery.PaymentMode;
 import com.digiyac.core.delivery.dto.CompleteDeliveryRequest;
@@ -27,15 +28,26 @@ import com.digiyac.core.delivery.repository.DeliveryOrderRepository;
 import com.digiyac.core.identity.AuthenticatedUser;
 import com.digiyac.core.identity.IdentityFacade;
 import com.digiyac.core.identity.UserRole;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.security.SecureRandom;
+import java.time.Clock;
+import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 
 @Service
 @Transactional(readOnly = true)
@@ -51,6 +63,11 @@ public class DeliveryService implements DeliveryDispatchPort {
     private final DeliverySettlementPort settlementPort;
     private final PasswordEncoder passwordEncoder;
     private final ApplicationEventPublisher eventPublisher;
+    private final TransactionTemplate requiresNewTransactionTemplate;
+    private final boolean sandboxCheckoutEnabled;
+    private final long searchTimeoutMinutes;
+    private final long paymentTimeoutMinutes;
+    private final Clock clock;
 
     public DeliveryService(
             DeliveryOrderRepository orderRepository,
@@ -60,12 +77,109 @@ public class DeliveryService implements DeliveryDispatchPort {
             PasswordEncoder passwordEncoder,
             ApplicationEventPublisher eventPublisher
     ) {
+        this(
+                orderRepository,
+                identityFacade,
+                pricingPort,
+                settlementPort,
+                passwordEncoder,
+                eventPublisher,
+                null,
+                true,
+                10L,
+                30L,
+                Clock.systemUTC()
+        );
+    }
+
+    @Autowired
+    public DeliveryService(
+            DeliveryOrderRepository orderRepository,
+            IdentityFacade identityFacade,
+            DeliveryPricingPort pricingPort,
+            DeliverySettlementPort settlementPort,
+            PasswordEncoder passwordEncoder,
+            ApplicationEventPublisher eventPublisher,
+            PlatformTransactionManager transactionManager,
+            @Value("${digiyac.payments.sandbox-checkout-enabled:true}") boolean sandboxCheckoutEnabled,
+            @Value("${digiyac.dispatch.search-timeout-minutes:10}") long searchTimeoutMinutes,
+            @Value("${digiyac.dispatch.payment-timeout-minutes:30}") long paymentTimeoutMinutes
+    ) {
+        this(
+                orderRepository,
+                identityFacade,
+                pricingPort,
+                settlementPort,
+                passwordEncoder,
+                eventPublisher,
+                requiresNewTemplate(transactionManager),
+                sandboxCheckoutEnabled,
+                searchTimeoutMinutes,
+                paymentTimeoutMinutes,
+                Clock.systemUTC()
+        );
+    }
+
+    public DeliveryService(
+            DeliveryOrderRepository orderRepository,
+            IdentityFacade identityFacade,
+            DeliveryPricingPort pricingPort,
+            DeliverySettlementPort settlementPort,
+            PasswordEncoder passwordEncoder,
+            ApplicationEventPublisher eventPublisher,
+            boolean sandboxCheckoutEnabled,
+            long searchTimeoutMinutes,
+            long paymentTimeoutMinutes,
+            Clock clock
+    ) {
+        this(
+                orderRepository,
+                identityFacade,
+                pricingPort,
+                settlementPort,
+                passwordEncoder,
+                eventPublisher,
+                null,
+                sandboxCheckoutEnabled,
+                searchTimeoutMinutes,
+                paymentTimeoutMinutes,
+                clock
+        );
+    }
+
+    private DeliveryService(
+            DeliveryOrderRepository orderRepository,
+            IdentityFacade identityFacade,
+            DeliveryPricingPort pricingPort,
+            DeliverySettlementPort settlementPort,
+            PasswordEncoder passwordEncoder,
+            ApplicationEventPublisher eventPublisher,
+            TransactionTemplate requiresNewTransactionTemplate,
+            boolean sandboxCheckoutEnabled,
+            long searchTimeoutMinutes,
+            long paymentTimeoutMinutes,
+            Clock clock
+    ) {
         this.orderRepository = orderRepository;
         this.identityFacade = identityFacade;
         this.pricingPort = pricingPort;
         this.settlementPort = settlementPort;
         this.passwordEncoder = passwordEncoder;
         this.eventPublisher = eventPublisher;
+        this.requiresNewTransactionTemplate = requiresNewTransactionTemplate;
+        this.sandboxCheckoutEnabled = sandboxCheckoutEnabled;
+        this.searchTimeoutMinutes = Math.max(1L, searchTimeoutMinutes);
+        this.paymentTimeoutMinutes = Math.max(1L, paymentTimeoutMinutes);
+        this.clock = clock;
+    }
+
+    private static TransactionTemplate requiresNewTemplate(PlatformTransactionManager transactionManager) {
+        if (transactionManager == null) {
+            return null;
+        }
+        TransactionTemplate template = new TransactionTemplate(transactionManager);
+        template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        return template;
     }
 
     @Transactional
@@ -124,6 +238,90 @@ public class DeliveryService implements DeliveryDispatchPort {
         DeliveryOrderEntity saved = orderRepository.save(order);
         publishReadyForDispatch(saved);
         return DeliveryOrderResponse.from(saved);
+    }
+
+    @Transactional
+    public DeliveryOrderResponse payEscrowAsRequester(UUID orderId, UUID requesterId) {
+        if (!sandboxCheckoutEnabled) {
+            throw DomainException.forbidden("Direct sandbox escrow checkout is disabled");
+        }
+        DeliveryOrderEntity order = requireOrder(orderId);
+        if (!requesterId.equals(order.getRequesterId())) {
+            throw DomainException.forbidden("Only the order requester can complete escrow payment");
+        }
+        if (order.getFulfillmentMode() != FulfillmentMode.ON_DEMAND) {
+            throw DomainException.conflict("Escrow checkout is only available for on-demand delivery orders");
+        }
+        order.confirmEscrowPayment();
+        DeliveryOrderEntity saved = orderRepository.save(order);
+        publishReadyForDispatch(saved);
+        return DeliveryOrderResponse.from(saved);
+    }
+
+    @Scheduled(fixedDelayString = "${digiyac.dispatch.expiry-sweep-ms:60000}")
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    public int expireStaleOrders() {
+        Instant now = clock.instant();
+        Instant searchCutoff = now.minusSeconds(searchTimeoutMinutes * 60L);
+        Instant paymentCutoff = now.minusSeconds(paymentTimeoutMinutes * 60L);
+
+        int expired = 0;
+        List<DeliveryOrderEntity> staleSearching = orderRepository
+                .findByFulfillmentModeAndStatusAndUpdatedAtBefore(
+                        FulfillmentMode.ON_DEMAND, OrderStatus.SEARCHING_RUNNER, searchCutoff);
+        for (DeliveryOrderEntity candidate : staleSearching) {
+            if (expireSingleOrder(candidate.getId(), OrderStatus.SEARCHING_RUNNER, searchCutoff)) {
+                expired++;
+            }
+        }
+
+        List<DeliveryOrderEntity> staleUnpaid = orderRepository
+                .findByFulfillmentModeAndStatusAndCreatedAtBefore(
+                        FulfillmentMode.ON_DEMAND, OrderStatus.AWAITING_PAYMENT, paymentCutoff);
+        for (DeliveryOrderEntity candidate : staleUnpaid) {
+            if (expireSingleOrder(candidate.getId(), OrderStatus.AWAITING_PAYMENT, paymentCutoff)) {
+                expired++;
+            }
+        }
+        return expired;
+    }
+
+    private boolean expireSingleOrder(UUID orderId, OrderStatus expectedStatus, Instant cutoff) {
+        boolean cancelled;
+        try {
+            cancelled = runInRequiresNew(() -> {
+                DeliveryOrderEntity fresh = orderRepository.findById(orderId).orElse(null);
+                if (fresh == null
+                        || fresh.getFulfillmentMode() != FulfillmentMode.ON_DEMAND
+                        || fresh.getStatus() != expectedStatus) {
+                    return false;
+                }
+                Instant relevantTimestamp = expectedStatus == OrderStatus.SEARCHING_RUNNER
+                        ? fresh.getUpdatedAt()
+                        : fresh.getCreatedAt();
+                if (relevantTimestamp == null || !relevantTimestamp.isBefore(cutoff)) {
+                    return false;
+                }
+                fresh.cancel();
+                orderRepository.saveAndFlush(fresh);
+                return true;
+            });
+        } catch (ObjectOptimisticLockingFailureException | DomainException ex) {
+            return false;
+        }
+
+        if (cancelled) {
+            eventPublisher.publishEvent(new OrderCancelledEvent(orderId));
+        }
+        return cancelled;
+    }
+
+    private boolean runInRequiresNew(BooleanSupplier action) {
+        if (requiresNewTransactionTemplate == null) {
+            return action.getAsBoolean();
+        }
+        Boolean result = requiresNewTransactionTemplate.execute(status -> action.getAsBoolean());
+        return Boolean.TRUE.equals(result);
     }
 
     @Transactional
