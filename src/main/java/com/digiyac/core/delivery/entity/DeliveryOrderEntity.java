@@ -261,6 +261,9 @@ public class DeliveryOrderEntity {
         if (this.status != OrderStatus.IN_TRANSIT) {
             throw DomainException.conflict("Order must be IN_TRANSIT to complete delivery");
         }
+        if (this.arrivedDropoffAt == null) {
+            throw DomainException.conflict("Runner must arrive at drop-off before completing delivery");
+        }
         Instant now = Instant.now();
         this.status = OrderStatus.DELIVERED;
         this.deliveredAt = now;
@@ -283,6 +286,18 @@ public class DeliveryOrderEntity {
         Instant now = Instant.now();
         this.status = OrderStatus.CANCELLED;
         this.cancelledAt = now;
+        this.updatedAt = now;
+    }
+
+    public void markRefunded() {
+        if (this.status != OrderStatus.CANCELLED && this.status != OrderStatus.SEARCHING_RUNNER) {
+            throw DomainException.conflict("Order cannot be marked refunded from status " + this.status);
+        }
+        Instant now = Instant.now();
+        this.status = OrderStatus.REFUNDED;
+        if (this.cancelledAt == null) {
+            this.cancelledAt = now;
+        }
         this.updatedAt = now;
     }
 

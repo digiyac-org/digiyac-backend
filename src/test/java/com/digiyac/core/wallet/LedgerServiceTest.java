@@ -80,6 +80,8 @@ class LedgerServiceTest {
                     case "findByIdempotencyKey" -> entries.values().stream()
                             .filter(e -> e.getIdempotencyKey().equals(args[0]))
                             .findFirst();
+                    case "existsByReferenceTypeAndReferenceId" -> entries.values().stream()
+                            .anyMatch(e -> e.getReferenceType() == args[0] && e.getReferenceId().equals(args[1]));
                     case "findAllById" -> {
                         @SuppressWarnings("unchecked")
                         Iterable<UUID> ids = (Iterable<UUID>) args[0];
@@ -124,13 +126,13 @@ class LedgerServiceTest {
     void escrowLockAndSettlementBalancesSystemAndCourierAccountsIdempotently() {
         UUID orderId = UUID.randomUUID();
         UUID courierId = UUID.randomUUID();
-        Money fee = Money.ofMinor(100_000L, "NGN");
+        Money fee = Money.ofMinor(100_000L, "GHS");
 
         LedgerReceipt lock1 = ledgerService.lockOrderEscrow("PAYSTACK:ref_1", orderId, fee);
         LedgerReceipt lock2 = ledgerService.lockOrderEscrow("PAYSTACK:ref_1", orderId, fee);
         assertThat(lock2.ledgerEntryId()).isEqualTo(lock1.ledgerEntryId());
 
-        PlatformFinanceSnapshot mid = ledgerService.getPlatformFinanceSnapshot("NGN");
+        PlatformFinanceSnapshot mid = ledgerService.getPlatformFinanceSnapshot("GHS");
         assertThat(mid.escrowHeldMinor()).isEqualTo(100_000L);
         assertThat(mid.gatewayClearingMinor()).isEqualTo(100_000L);
 
@@ -138,11 +140,11 @@ class LedgerServiceTest {
         LedgerReceipt settle2 = ledgerService.settleOrderDelivery(orderId, courierId, PaymentMode.ESCROW, fee, 2000);
         assertThat(settle2.ledgerEntryId()).isEqualTo(settle1.ledgerEntryId());
 
-        PlatformFinanceSnapshot after = ledgerService.getPlatformFinanceSnapshot("NGN");
+        PlatformFinanceSnapshot after = ledgerService.getPlatformFinanceSnapshot("GHS");
         assertThat(after.escrowHeldMinor()).isZero();
         assertThat(after.platformRevenueMinor()).isEqualTo(20_000L);
 
-        WalletSummaryResponse courierWallet = ledgerService.getOrCreateUserWallet(courierId, "NGN");
+        WalletSummaryResponse courierWallet = ledgerService.getOrCreateUserWallet(courierId, "GHS");
         assertThat(courierWallet.availableBalanceMinor()).isEqualTo(80_000L);
         assertThat(courierWallet.cashDeliveriesLocked()).isFalse();
 
@@ -152,15 +154,15 @@ class LedgerServiceTest {
     @Test
     void payOnDeliveryDebitsCommissionLocksCashAtCeilingAndAutoOffsetsOnEscrow() {
         UUID courierId = UUID.randomUUID();
-        Money fee = Money.ofMinor(125_000L, "NGN"); // 20% = 25,000 minor per trip
+        Money fee = Money.ofMinor(125_000L, "GHS"); // 20% = 25,000 minor per trip
 
         // 10 cash deliveries = -250,000 minor (hits 250,000 debt ceiling)
         for (int i = 0; i < 10; i++) {
             ledgerService.settleOrderDelivery(UUID.randomUUID(), courierId, PaymentMode.PAY_ON_DELIVERY, fee, 2000);
         }
 
-        assertThat(ledgerService.isCourierBlockedFromCashOrders(courierId, "NGN")).isTrue();
-        WalletSummaryResponse atCeiling = ledgerService.getOrCreateUserWallet(courierId, "NGN");
+        assertThat(ledgerService.isCourierBlockedFromCashOrders(courierId, "GHS")).isTrue();
+        WalletSummaryResponse atCeiling = ledgerService.getOrCreateUserWallet(courierId, "GHS");
         assertThat(atCeiling.availableBalanceMinor()).isEqualTo(-250_000L);
 
         // Completing one Escrow delivery earns +100,000 and auto-offsets debt to -150,000 (unlocks cash!)
@@ -168,11 +170,11 @@ class LedgerServiceTest {
         ledgerService.lockOrderEscrow("LOCK:" + escrowOrder, escrowOrder, fee);
         ledgerService.settleOrderDelivery(escrowOrder, courierId, PaymentMode.ESCROW, fee, 2000);
 
-        assertThat(ledgerService.isCourierBlockedFromCashOrders(courierId, "NGN")).isFalse();
-        WalletSummaryResponse afterOffset = ledgerService.getOrCreateUserWallet(courierId, "NGN");
+        assertThat(ledgerService.isCourierBlockedFromCashOrders(courierId, "GHS")).isFalse();
+        WalletSummaryResponse afterOffset = ledgerService.getOrCreateUserWallet(courierId, "GHS");
         assertThat(afterOffset.availableBalanceMinor()).isEqualTo(-150_000L);
 
-        List<WalletTransactionResponse> txs = ledgerService.getRecentTransactions(courierId, "NGN");
+        List<WalletTransactionResponse> txs = ledgerService.getRecentTransactions(courierId, "GHS");
         assertThat(txs).hasSize(11);
         assertEveryLedgerEntryIsBalanced();
     }
@@ -183,25 +185,25 @@ class LedgerServiceTest {
         UUID payout1 = UUID.randomUUID();
         UUID payout2 = UUID.randomUUID();
 
-        ledgerService.creditWalletTopUp("TOPUP:1", UUID.randomUUID(), userId, Money.ofMinor(100_000L, "NGN"));
+        ledgerService.creditWalletTopUp("TOPUP:1", UUID.randomUUID(), userId, Money.ofMinor(100_000L, "GHS"));
 
         assertThatThrownBy(() -> ledgerService.initiateWithdrawalHold(
-                "HOLD:too-much", UUID.randomUUID(), userId, Money.ofMinor(150_000L, "NGN")))
+                "HOLD:too-much", UUID.randomUUID(), userId, Money.ofMinor(150_000L, "GHS")))
                 .isInstanceOf(DomainException.class)
                 .hasMessageContaining("Insufficient");
 
-        ledgerService.initiateWithdrawalHold("HOLD:1", payout1, userId, Money.ofMinor(60_000L, "NGN"));
-        WalletSummaryResponse held = ledgerService.getOrCreateUserWallet(userId, "NGN");
+        ledgerService.initiateWithdrawalHold("HOLD:1", payout1, userId, Money.ofMinor(60_000L, "GHS"));
+        WalletSummaryResponse held = ledgerService.getOrCreateUserWallet(userId, "GHS");
         assertThat(held.availableBalanceMinor()).isEqualTo(40_000L);
         assertThat(held.lockedBalanceMinor()).isEqualTo(60_000L);
 
-        ledgerService.finalizeWithdrawal("SETTLE:1", payout1, userId, Money.ofMinor(60_000L, "NGN"));
-        assertThat(ledgerService.getOrCreateUserWallet(userId, "NGN").lockedBalanceMinor()).isZero();
+        ledgerService.finalizeWithdrawal("SETTLE:1", payout1, userId, Money.ofMinor(60_000L, "GHS"));
+        assertThat(ledgerService.getOrCreateUserWallet(userId, "GHS").lockedBalanceMinor()).isZero();
 
-        ledgerService.initiateWithdrawalHold("HOLD:2", payout2, userId, Money.ofMinor(40_000L, "NGN"));
-        ledgerService.reverseFailedWithdrawal("REV:2", payout2, userId, Money.ofMinor(40_000L, "NGN"));
+        ledgerService.initiateWithdrawalHold("HOLD:2", payout2, userId, Money.ofMinor(40_000L, "GHS"));
+        ledgerService.reverseFailedWithdrawal("REV:2", payout2, userId, Money.ofMinor(40_000L, "GHS"));
 
-        WalletSummaryResponse finalWallet = ledgerService.getOrCreateUserWallet(userId, "NGN");
+        WalletSummaryResponse finalWallet = ledgerService.getOrCreateUserWallet(userId, "GHS");
         assertThat(finalWallet.availableBalanceMinor()).isEqualTo(40_000L);
         assertThat(finalWallet.lockedBalanceMinor()).isZero();
         assertEveryLedgerEntryIsBalanced();
@@ -211,14 +213,85 @@ class LedgerServiceTest {
     void escrowRefundReturnsFundsToSender() {
         UUID orderId = UUID.randomUUID();
         UUID senderId = UUID.randomUUID();
-        Money fee = Money.ofMinor(75_000L, "NGN");
+        Money fee = Money.ofMinor(75_000L, "GHS");
 
         ledgerService.lockOrderEscrow("LOCK:" + orderId, orderId, fee);
         ledgerService.refundOrderEscrowToSender("REFUND:" + orderId, orderId, senderId, fee);
 
-        assertThat(ledgerService.getPlatformFinanceSnapshot("NGN").escrowHeldMinor()).isZero();
-        assertThat(ledgerService.getOrCreateUserWallet(senderId, "NGN").availableBalanceMinor()).isEqualTo(75_000L);
+        assertThat(ledgerService.getPlatformFinanceSnapshot("GHS").escrowHeldMinor()).isZero();
+        assertThat(ledgerService.getOrCreateUserWallet(senderId, "GHS").availableBalanceMinor()).isEqualTo(75_000L);
         assertEveryLedgerEntryIsBalanced();
+    }
+
+    @Test
+    void refundEscrowIfLockedOnlyRefundsWhenEscrowLockExistsAndPreventsDoubleRefund() {
+        UUID unlockedOrderId = UUID.randomUUID();
+        UUID lockedOrderId = UUID.randomUUID();
+        UUID senderId = UUID.randomUUID();
+        Money fee = Money.ofMinor(4_500L, "GHS");
+
+        assertThat(ledgerService.refundEscrowIfLocked(unlockedOrderId, senderId, fee)).isFalse();
+        assertThat(entries).isEmpty();
+
+        ledgerService.lockOrderEscrow("PAYSTACK_ESCROW:" + lockedOrderId, lockedOrderId, fee);
+        assertThat(ledgerService.refundEscrowIfLocked(lockedOrderId, senderId, fee)).isTrue();
+        assertThat(ledgerService.refundEscrowIfLocked(lockedOrderId, senderId, fee)).isFalse();
+
+        assertThat(ledgerService.getPlatformFinanceSnapshot("GHS").escrowHeldMinor()).isZero();
+        assertThat(ledgerService.getOrCreateUserWallet(senderId, "GHS").availableBalanceMinor()).isEqualTo(4_500L);
+        assertEveryLedgerEntryIsBalanced();
+    }
+
+    @Test
+    void refundEscrowIfLockedReturnsFalseWhenOrderAlreadySettledOrRefundedUnderAnotherKey() {
+        UUID settledOrderId = UUID.randomUUID();
+        UUID alreadyRefundedOrderId = UUID.randomUUID();
+        UUID runnerId = UUID.randomUUID();
+        UUID senderId = UUID.randomUUID();
+        Money fee = Money.ofMinor(5_000L, "GHS");
+
+        ledgerService.lockOrderEscrow("LOCK:" + settledOrderId, settledOrderId, fee);
+        ledgerService.settleOrderDelivery(settledOrderId, runnerId, PaymentMode.ESCROW, fee, 2000);
+        int entriesAfterSettle = entries.size();
+        int postingsAfterSettle = postings.size();
+
+        assertThat(ledgerService.refundEscrowIfLocked(settledOrderId, senderId, fee)).isFalse();
+        assertThat(entries).hasSize(entriesAfterSettle);
+        assertThat(postings).hasSize(postingsAfterSettle);
+
+        ledgerService.lockOrderEscrow("LOCK:" + alreadyRefundedOrderId, alreadyRefundedOrderId, fee);
+        ledgerService.refundOrderEscrowToSender("ALT_REFUND:" + alreadyRefundedOrderId, alreadyRefundedOrderId, senderId, fee);
+        int entriesAfterRefund = entries.size();
+        int postingsAfterRefund = postings.size();
+
+        assertThat(ledgerService.refundEscrowIfLocked(alreadyRefundedOrderId, senderId, fee)).isFalse();
+        assertThat(entries).hasSize(entriesAfterRefund);
+        assertThat(postings).hasSize(postingsAfterRefund);
+        assertEveryLedgerEntryIsBalanced();
+    }
+
+    @Test
+    void rejectsUnsupportedCurrenciesAndNormalizesLowercaseGhs() {
+        UUID userId = UUID.randomUUID();
+
+        assertThatThrownBy(() -> ledgerService.getOrCreateUserWallet(userId, "XXX"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Unsupported currency");
+        assertThatThrownBy(() -> ledgerService.getOrCreateUserWallet(userId, "USD"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Unsupported currency");
+        assertThatThrownBy(() -> ledgerService.getOrCreateUserWallet(userId, "NGN"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Unsupported currency");
+        assertThatThrownBy(() -> ledgerService.getPlatformFinanceSnapshot("   "))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Unsupported currency");
+        assertThatThrownBy(() -> ledgerService.creditWalletTopUp("TOP:BAD", UUID.randomUUID(), userId, Money.ofMinor(500L, "USD")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Unsupported currency");
+
+        assertThat(accounts).isEmpty();
+        assertThat(ledgerService.getOrCreateUserWallet(userId, " ghs ").currency()).isEqualTo("GHS");
     }
 
     @Test

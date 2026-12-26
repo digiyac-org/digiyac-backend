@@ -119,6 +119,18 @@ public class TravelerTripEntity {
         }
     }
 
+    public void releaseSlot() {
+        if (this.status == TravelerTripStatus.CANCELLED || this.status == TravelerTripStatus.COMPLETED) {
+            return;
+        }
+        if (this.availableSlots < this.totalSlots) {
+            this.availableSlots += 1;
+        }
+        if (this.status == TravelerTripStatus.FULL && this.availableSlots > 0) {
+            this.status = TravelerTripStatus.OPEN;
+        }
+    }
+
     public void cancel() {
         if (this.status == TravelerTripStatus.COMPLETED || this.status == TravelerTripStatus.CANCELLED) {
             throw DomainException.conflict("Trip is already " + this.status);

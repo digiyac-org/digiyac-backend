@@ -40,8 +40,10 @@ public class SecurityConfig {
             HttpSecurity http,
             JwtAuthenticationFilter jwtAuthenticationFilter,
             ObjectMapper objectMapper,
-            CorsConfigurationSource corsConfigurationSource
+            CorsConfigurationSource corsConfigurationSource,
+            @Value("${digiyac.security.rate-limit.enabled:true}") boolean rateLimitEnabled
     ) throws Exception {
+        ApiRateLimitFilter apiRateLimitFilter = new ApiRateLimitFilter(objectMapper, rateLimitEnabled);
         return http
                 .cors(cors -> cors.configurationSource(corsConfigurationSource))
                 .csrf(AbstractHttpConfigurer::disable)
@@ -72,6 +74,7 @@ public class SecurityConfig {
                         .anyRequest().authenticated()
                 )
                 .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class)
+                .addFilterBefore(apiRateLimitFilter, JwtAuthenticationFilter.class)
                 .build();
     }
 

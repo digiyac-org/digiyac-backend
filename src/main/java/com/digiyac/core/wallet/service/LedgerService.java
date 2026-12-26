@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -36,6 +37,8 @@ import java.util.stream.Collectors;
 @Service
 @Transactional(readOnly = true)
 public class LedgerService implements WalletFacade {
+
+    private static final Set<String> SUPPORTED_CURRENCIES = Set.of("GHS");
 
     private final WalletAccountRepository accountRepository;
     private final LedgerEntryRepository entryRepository;
@@ -157,6 +160,24 @@ public class LedgerService implements WalletFacade {
                         new PostingLine(platformRevenue, PostingDirection.CREDIT, commissionMinor)
                 )
         );
+    }
+
+    @Transactional
+    public boolean refundEscrowIfLocked(UUID orderId, UUID requesterId, Money deliveryFee) {
+        requirePositive(deliveryFee);
+        if (!entryRepository.existsByReferenceTypeAndReferenceId(LedgerReferenceType.ORDER_ESCROW_LOCK, orderId)) {
+            return false;
+        }
+        if (entryRepository.existsByReferenceTypeAndReferenceId(LedgerReferenceType.ORDER_SETTLEMENT, orderId)
+                || entryRepository.existsByReferenceTypeAndReferenceId(LedgerReferenceType.ORDER_ESCROW_REFUND, orderId)) {
+            return false;
+        }
+        String idempotencyKey = "ORDER_ESCROW_REFUND:" + orderId;
+        if (entryRepository.findByIdempotencyKey(idempotencyKey).isPresent()) {
+            return false;
+        }
+        refundOrderEscrowToSender(idempotencyKey, orderId, requesterId, deliveryFee);
+        return true;
     }
 
     @Override
@@ -416,13 +437,18 @@ public class LedgerService implements WalletFacade {
         if (money == null || money.amountMinor() <= 0) {
             throw new IllegalArgumentException("Money amount must be positive");
         }
+        normalizeCurrency(money.currency());
     }
 
     private static String normalizeCurrency(String currency) {
-        if (currency == null || currency.isBlank() || currency.length() != 3) {
-            throw new IllegalArgumentException("currency must be a 3-letter ISO code");
+        if (currency == null || currency.isBlank()) {
+            throw new IllegalArgumentException("Unsupported currency");
         }
-        return currency.trim().toUpperCase(Locale.ROOT);
+        String normalized = currency.trim().toUpperCase(Locale.ROOT);
+        if (!SUPPORTED_CURRENCIES.contains(normalized)) {
+            throw new IllegalArgumentException("Unsupported currency");
+        }
+        return normalized;
     }
 
     private record PostingLine(WalletAccountEntity account, PostingDirection direction, long amountMinor) {

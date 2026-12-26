@@ -1,11 +1,13 @@
 package com.digiyac.core.identity.service;
 
 import com.digiyac.core.common.DomainException;
+import com.digiyac.core.common.ImageUrlValidator;
 import com.digiyac.core.identity.AccountTier;
 import com.digiyac.core.identity.AdminIdentityFacade;
 import com.digiyac.core.identity.AdminRunnerKycView;
 import com.digiyac.core.identity.IdentityFacade;
 import com.digiyac.core.identity.RunnerEligibility;
+import com.digiyac.core.identity.RunnerKycRevokedEvent;
 import com.digiyac.core.identity.RunnerKycStatus;
 import com.digiyac.core.identity.UserRole;
 import com.digiyac.core.identity.UserSummary;
@@ -20,6 +22,8 @@ import com.digiyac.core.identity.entity.UserEntity;
 import com.digiyac.core.identity.repository.RunnerProfileRepository;
 import com.digiyac.core.identity.repository.UserRepository;
 import com.digiyac.core.identity.security.JwtTokenService;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -44,6 +48,7 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
     private final RunnerProfileRepository runnerProfileRepository;
     private final PasswordEncoder passwordEncoder;
     private final JwtTokenService jwtTokenService;
+    private final ApplicationEventPublisher eventPublisher;
 
     public IdentityService(
             UserRepository userRepository,
@@ -51,10 +56,22 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
             PasswordEncoder passwordEncoder,
             JwtTokenService jwtTokenService
     ) {
+        this(userRepository, runnerProfileRepository, passwordEncoder, jwtTokenService, null);
+    }
+
+    @Autowired
+    public IdentityService(
+            UserRepository userRepository,
+            RunnerProfileRepository runnerProfileRepository,
+            PasswordEncoder passwordEncoder,
+            JwtTokenService jwtTokenService,
+            ApplicationEventPublisher eventPublisher
+    ) {
         this.userRepository = userRepository;
         this.runnerProfileRepository = runnerProfileRepository;
         this.passwordEncoder = passwordEncoder;
         this.jwtTokenService = jwtTokenService;
+        this.eventPublisher = eventPublisher;
     }
 
     @Transactional
@@ -63,21 +80,8 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
         String email = normalizeEmail(request.email());
         String passwordHash = passwordEncoder.encode(request.password());
 
-        Optional<UserEntity> existingByPhone = userRepository.findByPhone(phone);
-        if (existingByPhone.isPresent()) {
-            UserEntity existing = existingByPhone.get();
-            if (existing.isSuspended()) {
-                throw DomainException.forbidden("Account is suspended");
-            }
-            if (existing.getAccountTier() != AccountTier.LIGHT || existing.getPasswordHash() != null) {
-                throw DomainException.conflict("Phone number is already registered");
-            }
-            if (userRepository.existsByEmailIgnoreCase(email)) {
-                throw DomainException.conflict("Email is already registered");
-            }
-            existing.upgradeToStandard(request.universityId(), request.fullName().trim(), email, passwordHash);
-            UserEntity saved = userRepository.save(existing);
-            return buildAuthResponse(saved);
+        if (userRepository.findByPhone(phone).isPresent()) {
+            throw DomainException.conflict("Phone number is already registered; please sign in");
         }
 
         if (userRepository.existsByEmailIgnoreCase(email)) {
@@ -116,17 +120,8 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
     @Transactional
     public AuthTokenResponse guestCheckoutAuth(GuestCheckoutRequest request) {
         String phone = normalizePhone(request.phone());
-        Optional<UserEntity> existingOpt = userRepository.findByPhone(phone);
-
-        if (existingOpt.isPresent()) {
-            UserEntity existing = existingOpt.get();
-            if (existing.isSuspended()) {
-                throw DomainException.forbidden("Account is suspended");
-            }
-            if (existing.getAccountTier() != AccountTier.LIGHT) {
-                throw DomainException.conflict("Account already registered; please log in with your password");
-            }
-            return buildAuthResponse(existing);
+        if (userRepository.findByPhone(phone).isPresent()) {
+            throw DomainException.conflict("An account with this phone number already exists; please sign in");
         }
 
         UserEntity guest = new UserEntity(
@@ -144,6 +139,9 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
 
     @Transactional
     public RunnerKycResponse submitRunnerKyc(UUID userId, SubmitRunnerKycRequest request) {
+        String idDocumentUrl = ImageUrlValidator.validate(request.idDocumentUrl(), "idDocumentUrl");
+        String liveSelfieUrl = ImageUrlValidator.validate(request.liveSelfieUrl(), "liveSelfieUrl");
+
         UserEntity user = userRepository.findById(userId)
                 .orElseThrow(() -> DomainException.notFound("User not found"));
         if (user.isSuspended()) {
@@ -177,8 +175,8 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
                     request.universityId(),
                     nationalId,
                     bankHash,
-                    request.idDocumentUrl().trim(),
-                    request.liveSelfieUrl().trim(),
+                    idDocumentUrl,
+                    liveSelfieUrl,
                     normalizePhone(request.guarantorPhone()),
                     request.transportMode()
             );
@@ -197,8 +195,8 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
                 request.universityId(),
                 nationalId,
                 bankHash,
-                request.idDocumentUrl().trim(),
-                request.liveSelfieUrl().trim(),
+                idDocumentUrl,
+                liveSelfieUrl,
                 normalizePhone(request.guarantorPhone()),
                 request.transportMode()
         );
@@ -292,6 +290,9 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
         if (targetStatus == RunnerKycStatus.APPROVED) {
             user.promoteToRunner();
             userRepository.save(user);
+        } else if ((targetStatus == RunnerKycStatus.REJECTED || targetStatus == RunnerKycStatus.SUSPENDED)
+                && eventPublisher != null) {
+            eventPublisher.publishEvent(new RunnerKycRevokedEvent(runnerUserId, savedProfile.getUniversityId()));
         }
 
         return toAdminKycView(savedProfile, user);

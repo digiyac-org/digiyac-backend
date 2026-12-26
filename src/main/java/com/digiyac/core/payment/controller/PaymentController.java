@@ -1,6 +1,8 @@
 package com.digiyac.core.payment.controller;
 
 import com.digiyac.core.common.ApiResponse;
+import com.digiyac.core.common.DomainException;
+import com.digiyac.core.config.ApiRateLimitFilter;
 import com.digiyac.core.identity.AuthenticatedUser;
 import com.digiyac.core.payment.PaymentPurpose;
 import com.digiyac.core.payment.dto.InitializePaymentRequest;
@@ -111,6 +113,9 @@ public class PaymentController {
             @RequestBody byte[] rawBody,
             @RequestHeader(value = "X-Paystack-Signature", required = false) String signature
     ) {
+        if (rawBody != null && rawBody.length > ApiRateLimitFilter.MAX_WEBHOOK_BYTES) {
+            throw new DomainException(HttpStatus.PAYLOAD_TOO_LARGE, "Webhook payload exceeds maximum allowed size");
+        }
         String status = paymentService.handleWebhook(rawBody, signature);
         return ApiResponse.ok("Webhook processed", status);
     }

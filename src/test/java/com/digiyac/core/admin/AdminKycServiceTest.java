@@ -2,6 +2,7 @@ package com.digiyac.core.admin;
 
 import com.digiyac.core.common.DomainException;
 import com.digiyac.core.identity.AdminRunnerKycView;
+import com.digiyac.core.identity.RunnerKycRevokedEvent;
 import com.digiyac.core.identity.RunnerKycStatus;
 import com.digiyac.core.identity.TransportMode;
 import com.digiyac.core.identity.UserRole;
@@ -35,6 +36,7 @@ class AdminKycServiceTest {
 
     private Map<UUID, UserEntity> users;
     private Map<UUID, RunnerProfileEntity> profiles;
+    private List<Object> publishedEvents;
     private IdentityService identityService;
     private UUID ttuId;
 
@@ -42,6 +44,7 @@ class AdminKycServiceTest {
     void setUp() {
         users = new HashMap<>();
         profiles = new HashMap<>();
+        publishedEvents = new java.util.ArrayList<>();
         ttuId = UUID.fromString("11111111-1111-1111-1111-111111111111");
 
         UserRepository userRepo = (UserRepository) Proxy.newProxyInstance(
@@ -114,7 +117,8 @@ class AdminKycServiceTest {
                 userRepo,
                 profileRepo,
                 new BCryptPasswordEncoder(),
-                new JwtTokenService("test-secret-key-at-least-32-characters-long-for-hs256", 3600L, new ObjectMapper())
+                new JwtTokenService("test-secret-key-at-least-32-characters-long-for-hs256", 3600L, new ObjectMapper()),
+                publishedEvents::add
         );
     }
 
@@ -191,6 +195,9 @@ class AdminKycServiceTest {
                 "+233249999000", TransportMode.FOOT
         ));
         identityService.reviewRunnerKyc(userId, RunnerKycStatus.REJECTED);
+        assertThat(publishedEvents)
+                .containsExactly(new RunnerKycRevokedEvent(userId, ttuId));
+        publishedEvents.clear();
         assertThat(identityService.listRunnerKycApplications(RunnerKycStatus.PENDING_APPROVAL)).isEmpty();
 
         // Resubmit with clearer ID photo using same matric & payout account
@@ -205,11 +212,14 @@ class AdminKycServiceTest {
 
         // Approve then refresh session -> role immediately promoted to RUNNER
         identityService.reviewRunnerKyc(userId, RunnerKycStatus.APPROVED);
+        assertThat(publishedEvents).isEmpty();
         AuthTokenResponse refreshed = identityService.refreshSession(userId);
         assertThat(refreshed.user().role()).isEqualTo(UserRole.RUNNER);
 
-        // Suspend -> cannot resubmit KYC
+        // Suspend -> cannot resubmit KYC and publishes revocation event
         identityService.reviewRunnerKyc(userId, RunnerKycStatus.SUSPENDED);
+        assertThat(publishedEvents)
+                .containsExactly(new RunnerKycRevokedEvent(userId, ttuId));
         assertThatThrownBy(() -> identityService.submitRunnerKyc(userId, new SubmitRunnerKycRequest(
                 ttuId, "0721000789", "MTN", "0240000222",
                 "https://cdn.digiyac.gh/new.jpg", "https://cdn.digiyac.gh/new-selfie.jpg",

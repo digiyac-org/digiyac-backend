@@ -29,4 +29,14 @@ public class WalletDeliverySettlementAdapter implements DeliverySettlementPort {
     ) {
         ledgerService.settleOrderDelivery(orderId, runnerId, paymentMode, deliveryFee, commissionBps);
     }
+
+    @Override
+    public boolean refundEscrowIfLocked(UUID orderId, UUID requesterId, Money deliveryFee) {
+        return ledgerService.refundEscrowIfLocked(orderId, requesterId, deliveryFee);
+    }
+
+    @Override
+    public boolean isCourierBlockedFromCashOrders(UUID runnerId, String currency) {
+        return ledgerService.isCourierBlockedFromCashOrders(runnerId, currency);
+    }
 }

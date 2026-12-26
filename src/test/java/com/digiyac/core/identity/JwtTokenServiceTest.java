@@ -4,10 +4,13 @@ import com.digiyac.core.common.DomainException;
 import com.digiyac.core.identity.security.JwtTokenService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.springframework.mock.env.MockEnvironment;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.Base64;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -16,9 +19,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class JwtTokenServiceTest {
 
     private static final String SECRET = "super-secret-test-signing-key-32-bytes-minimum";
+    private static final String DEFAULT_DEV_SECRET = "change-this-to-a-long-random-256-bit-secret-in-local-dev";
 
     @Test
-    void issuesAndVerifiesValidToken() {
+    void issuesAndVerifiesValidTokenWithoutPhonePiiClaim() {
         Instant now = Instant.parse("2026-11-25T03:00:00Z");
         JwtTokenService service = new JwtTokenService(
                 SECRET, 3600, new ObjectMapper(), Clock.fixed(now, ZoneOffset.UTC));
@@ -27,11 +31,16 @@ class JwtTokenServiceTest {
         UUID campusId = UUID.randomUUID();
         String token = service.issueToken(new AuthenticatedUser(userId, UserRole.CUSTOMER, campusId, "+233241234567"));
 
+        String decodedPayload = new String(
+                Base64.getUrlDecoder().decode(token.split("\\.")[1]), StandardCharsets.UTF_8);
+        assertThat(decodedPayload).doesNotContain("\"phone\"");
+        assertThat(decodedPayload).doesNotContain("+233241234567");
+
         AuthenticatedUser parsed = service.parseAndVerify(token);
         assertThat(parsed.userId()).isEqualTo(userId);
         assertThat(parsed.role()).isEqualTo(UserRole.CUSTOMER);
         assertThat(parsed.universityId()).isEqualTo(campusId);
-        assertThat(parsed.phone()).isEqualTo("+233241234567");
+        assertThat(parsed.phone()).isEmpty();
     }
 
     @Test
@@ -51,5 +60,31 @@ class JwtTokenServiceTest {
         assertThatThrownBy(() -> expiredChecker.parseAndVerify(token))
                 .isInstanceOf(DomainException.class)
                 .hasMessageContaining("expired");
+    }
+
+    @Test
+    void blocksNonDevStartupWithDefaultOrBlankSecretAndAllowsLocalTestOrUniqueSecret() {
+        MockEnvironment noProfile = new MockEnvironment();
+        MockEnvironment prodProfile = new MockEnvironment();
+        prodProfile.setActiveProfiles("prod");
+
+        assertThatThrownBy(() -> new JwtTokenService(DEFAULT_DEV_SECRET, 3600, new ObjectMapper(), noProfile))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Production startup blocked");
+        assertThatThrownBy(() -> new JwtTokenService("   ", 3600, new ObjectMapper(), prodProfile))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Production startup blocked");
+        assertThatThrownBy(() -> new JwtTokenService(DEFAULT_DEV_SECRET, 3600, new ObjectMapper(), prodProfile))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Production startup blocked");
+
+        MockEnvironment localProfile = new MockEnvironment();
+        localProfile.setActiveProfiles("local");
+        MockEnvironment testProfile = new MockEnvironment();
+        testProfile.setActiveProfiles("test");
+
+        assertThat(new JwtTokenService(DEFAULT_DEV_SECRET, 3600, new ObjectMapper(), localProfile)).isNotNull();
+        assertThat(new JwtTokenService(DEFAULT_DEV_SECRET, 3600, new ObjectMapper(), testProfile)).isNotNull();
+        assertThat(new JwtTokenService(SECRET, 3600, new ObjectMapper(), prodProfile)).isNotNull();
     }
 }

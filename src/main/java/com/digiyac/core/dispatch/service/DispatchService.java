@@ -14,6 +14,7 @@ import com.digiyac.core.geo.NearbyRunner;
 import com.digiyac.core.geo.RunnerPresencePort;
 import com.digiyac.core.identity.IdentityFacade;
 import com.digiyac.core.identity.RunnerEligibility;
+import com.digiyac.core.identity.RunnerKycRevokedEvent;
 import com.digiyac.core.identity.TransportMode;
 import com.digiyac.core.wallet.WalletFacade;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -144,6 +145,11 @@ public class DispatchService {
     @EventListener
     public void onOrderCancelled(OrderCancelledEvent event) {
         clearOrder(event.orderId());
+    }
+
+    @EventListener
+    public void onRunnerKycRevoked(RunnerKycRevokedEvent event) {
+        goOffline(event.runnerUserId(), event.universityId());
     }
 
     @Scheduled(fixedDelayString = "${digiyac.dispatch.wave-sweep-ms:10000}")

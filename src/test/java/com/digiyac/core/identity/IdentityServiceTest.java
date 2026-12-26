@@ -95,22 +95,21 @@ class IdentityServiceTest {
     }
 
     @Test
-    void registerCustomerUpgradesExistingLightGuestAccount() {
+    void registerCustomerRejectsExistingLightGuestAccountWithoutHijacking() {
         UUID campusId = UUID.randomUUID();
         AuthTokenResponse guestSession = identityService.guestCheckoutAuth(
                 new GuestCheckoutRequest("Guest Sender", "+233241112222", campusId));
         assertThat(guestSession.user().accountTier()).isEqualTo(AccountTier.LIGHT);
 
-        AuthTokenResponse upgraded = identityService.registerCustomer(
-                new RegisterUserRequest("Ama Mensah", "+233 24 111 2222", "Ama@Example.com", "Password123!", campusId));
+        assertThatThrownBy(() -> identityService.registerCustomer(
+                new RegisterUserRequest("Attacker", "+233 24 111 2222", "attacker@example.com", "Password123!", campusId)))
+                .isInstanceOf(DomainException.class)
+                .hasMessageContaining("already registered; please sign in");
 
-        assertThat(upgraded.user().id()).isEqualTo(guestSession.user().id());
-        assertThat(upgraded.user().accountTier()).isEqualTo(AccountTier.STANDARD);
-        assertThat(upgraded.user().email()).isEqualTo("ama@example.com");
-        assertThat(upgraded.accessToken()).isNotBlank();
-
-        AuthTokenResponse loggedIn = identityService.login(new LoginRequest("ama@example.com", "Password123!"));
-        assertThat(loggedIn.user().id()).isEqualTo(upgraded.user().id());
+        UserEntity original = users.get(guestSession.user().id());
+        assertThat(original.getAccountTier()).isEqualTo(AccountTier.LIGHT);
+        assertThat(original.getEmail()).isNull();
+        assertThat(original.getPasswordHash()).isNull();
     }
 
     @Test
@@ -121,7 +120,41 @@ class IdentityServiceTest {
 
         assertThatThrownBy(() -> identityService.guestCheckoutAuth(new GuestCheckoutRequest("Attacker", "+233241112222", campusId)))
                 .isInstanceOf(DomainException.class)
-                .hasMessageContaining("already registered");
+                .hasMessageContaining("already exists; please sign in");
+    }
+
+    @Test
+    void guestCheckoutBlocksHijackOfExistingLightAccount() {
+        UUID campusId = UUID.randomUUID();
+        identityService.guestCheckoutAuth(
+                new GuestCheckoutRequest("Real Guest", "+233241119999", campusId));
+
+        assertThatThrownBy(() -> identityService.guestCheckoutAuth(
+                new GuestCheckoutRequest("Attacker", "+233 24 111 9999", campusId)))
+                .isInstanceOf(DomainException.class)
+                .hasMessageContaining("already exists; please sign in");
+    }
+
+    @Test
+    void submitRunnerKycRejectsUnsafeImageUrlsAndAcceptsRasterDataUrl() {
+        UUID campusId = UUID.randomUUID();
+        AuthTokenResponse user = identityService.registerCustomer(
+                new RegisterUserRequest("Safe Runner", "+233247778888", "safe@example.com", "Password123!", campusId));
+
+        assertThatThrownBy(() -> identityService.submitRunnerKyc(user.user().id(), new SubmitRunnerKycRequest(
+                campusId, "GHA-111222333-4", "MTN", "0247778888",
+                "javascript:alert(1)", "https://cdn.digiyac.gh/selfie.jpg", "+233240001111", TransportMode.FOOT)))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        assertThatThrownBy(() -> identityService.submitRunnerKyc(user.user().id(), new SubmitRunnerKycRequest(
+                campusId, "GHA-111222333-4", "MTN", "0247778888",
+                "https://cdn.digiyac.gh/id.jpg", "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=", "+233240001111", TransportMode.FOOT)))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        var kyc = identityService.submitRunnerKyc(user.user().id(), new SubmitRunnerKycRequest(
+                campusId, "GHA-111222333-4", "MTN", "0247778888",
+                "data:image/png;base64,iVBORw0KGgo=", "https://cdn.digiyac.gh/selfie.jpg", "+233240001111", TransportMode.FOOT));
+        assertThat(kyc.kycStatus()).isEqualTo(RunnerKycStatus.PENDING_APPROVAL);
     }
 
     @Test
