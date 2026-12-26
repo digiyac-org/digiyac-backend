@@ -98,7 +98,7 @@ public class PaystackRestClient implements PaystackClient {
         body.put("reference", reference);
         body.put("mobile_money", mobileMoney);
 
-        JsonNode data = post("/charge", body);
+        JsonNode data = postCharge("/charge", body);
         return new MobileMoneyChargeResult(
                 text(data, "reference"),
                 text(data, "status"),
@@ -183,6 +183,14 @@ public class PaystackRestClient implements PaystackClient {
     }
 
     private JsonNode post(String path, Map<String, Object> body) {
+        return postInternal(path, body, false);
+    }
+
+    private JsonNode postCharge(String path, Map<String, Object> body) {
+        return postInternal(path, body, true);
+    }
+
+    private JsonNode postInternal(String path, Map<String, Object> body, boolean allowRecoverableCharge) {
         requireConfigured();
         try {
             JsonNode root = restClient.post()
@@ -193,11 +201,22 @@ public class PaystackRestClient implements PaystackClient {
                     .body(JsonNode.class);
             return unwrapData(root, path);
         } catch (RestClientResponseException ex) {
-            log.warn("Paystack POST {} failed with status {}", path, ex.getStatusCode().value());
-            if (ex.getStatusCode().is5xxServerError() || ex.getStatusCode().value() == 408) {
-                throw new PaystackAmbiguousException("Payment provider returned server error or timeout (HTTP " + ex.getStatusCode().value() + "); verify status before retrying");
+            int statusCode = ex.getStatusCode().value();
+            JsonNode errorBody = safeParseBody(ex);
+            if (allowRecoverableCharge && ex.getStatusCode().is4xxClientError()) {
+                JsonNode recoverable = tryExtractRecoverableCharge(errorBody);
+                if (recoverable != null) {
+                    log.info("Paystack POST {} returned HTTP {} with recoverable charge status={}",
+                            path, statusCode, text(recoverable, "status"));
+                    return recoverable;
+                }
             }
-            throw DomainException.conflict("Payment provider rejected request: " + extractErrorMessage(ex));
+            String message = extractErrorMessage(errorBody, statusCode);
+            log.warn("Paystack POST {} failed with status {}: {}", path, statusCode, message);
+            if (ex.getStatusCode().is5xxServerError() || statusCode == 408) {
+                throw new PaystackAmbiguousException("Payment provider returned server error or timeout (HTTP " + statusCode + "); verify status before retrying");
+            }
+            throw DomainException.conflict("Payment provider rejected request: " + message);
         } catch (RestClientException ex) {
             log.warn("Paystack POST {} transport error: {}", path, ex.getMessage());
             throw new PaystackAmbiguousException("Payment provider request timed out or failed in transit; verify status before retrying");
@@ -240,16 +259,65 @@ public class PaystackRestClient implements PaystackClient {
         }
     }
 
-    private static String extractErrorMessage(RestClientResponseException ex) {
+    private static JsonNode safeParseBody(RestClientResponseException ex) {
         try {
-            JsonNode body = ex.getResponseBodyAs(JsonNode.class);
-            if (body != null && body.hasNonNull("message")) {
-                return body.path("message").asText();
-            }
+            return ex.getResponseBodyAs(JsonNode.class);
         } catch (Exception ignored) {
-            // fall back to HTTP status text
+            return null;
         }
-        return "HTTP " + ex.getStatusCode().value();
+    }
+
+    static JsonNode tryExtractRecoverableCharge(JsonNode body) {
+        if (body == null || !body.isObject()) {
+            return null;
+        }
+        JsonNode data = body.path("data");
+        if (!data.isObject()) {
+            return null;
+        }
+        String chargeStatus = text(data, "status");
+        if (chargeStatus == null) {
+            return null;
+        }
+        return switch (chargeStatus.trim().toLowerCase(java.util.Locale.ROOT)) {
+            case "pay_offline", "send_otp", "open_url", "pending" -> data;
+            default -> null;
+        };
+    }
+
+    static String extractErrorMessage(JsonNode body, int statusCode) {
+        if (body != null && body.isObject()) {
+            JsonNode data = body.path("data");
+            String detail = firstNonBlank(
+                    data.isObject() ? text(data, "message") : null,
+                    data.isObject() ? text(data, "display_text") : null,
+                    data.isObject() ? text(data, "gateway_response") : null
+            );
+            String topMessage = text(body, "message");
+            if (detail != null && topMessage != null && !detail.equalsIgnoreCase(topMessage)) {
+                return topMessage + " — " + detail;
+            }
+            if (detail != null) {
+                return detail;
+            }
+            if (topMessage != null) {
+                return topMessage;
+            }
+        }
+        return "HTTP " + statusCode;
+    }
+
+    private static String extractErrorMessage(RestClientResponseException ex) {
+        return extractErrorMessage(safeParseBody(ex), ex.getStatusCode().value());
+    }
+
+    private static String firstNonBlank(String... candidates) {
+        for (String c : candidates) {
+            if (c != null && !c.isBlank()) {
+                return c.trim();
+            }
+        }
+        return null;
     }
 
     private static String text(JsonNode node, String field) {
