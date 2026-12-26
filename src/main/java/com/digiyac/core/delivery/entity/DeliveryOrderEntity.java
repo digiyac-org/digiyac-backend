@@ -296,6 +296,7 @@ public class DeliveryOrderEntity {
 
     public UUID getId() { return id; }
     public void setIdForTest(UUID id) { this.id = id; }
+    public void setCreatedAtForTest(Instant createdAt) { this.createdAt = createdAt; }
     public String getTrackingCode() { return trackingCode; }
     public UUID getUniversityId() { return universityId; }
     public UUID getRequesterId() { return requesterId; }
