@@ -137,6 +137,15 @@ public class DeliveryOrderEntity {
     @Column(name = "traveler_trip_id")
     private UUID travelerTripId;
 
+    @Column(name = "prohibited_items_confirmed", nullable = false)
+    private boolean prohibitedItemsConfirmed = false;
+
+    @Column(name = "prohibited_items_confirmed_at")
+    private Instant prohibitedItemsConfirmedAt;
+
+    @Column(name = "prohibited_items_confirmed_by")
+    private UUID prohibitedItemsConfirmedBy;
+
     @Version
     @Column(name = "version", nullable = false)
     private long version;
@@ -308,6 +317,20 @@ public class DeliveryOrderEntity {
         this.runnerId = travelerUserId;
         this.updatedAt = Instant.now();
     }
+
+    public void recordProhibitedItemsAttestation(UUID confirmedByUserId, Instant confirmedAt) {
+        if (confirmedByUserId == null || confirmedAt == null) {
+            throw new IllegalArgumentException("Attestation user and timestamp are required");
+        }
+        this.prohibitedItemsConfirmed = true;
+        this.prohibitedItemsConfirmedBy = confirmedByUserId;
+        this.prohibitedItemsConfirmedAt = confirmedAt;
+        this.updatedAt = confirmedAt;
+    }
+
+    public boolean isProhibitedItemsConfirmed() { return prohibitedItemsConfirmed; }
+    public Instant getProhibitedItemsConfirmedAt() { return prohibitedItemsConfirmedAt; }
+    public UUID getProhibitedItemsConfirmedBy() { return prohibitedItemsConfirmedBy; }
 
     public FulfillmentMode getFulfillmentMode() { return fulfillmentMode; }
     public ParcelSize getParcelSize() { return parcelSize; }

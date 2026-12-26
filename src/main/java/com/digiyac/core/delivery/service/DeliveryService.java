@@ -186,6 +186,9 @@ public class DeliveryService implements DeliveryDispatchPort {
     @Transactional
     public OrderCreatedResponse createOrder(UUID requesterId, CreateDeliveryOrderRequest request) {
         identityFacade.requireActiveUser(requesterId);
+        if (!request.prohibitedItemsConfirmed()) {
+            throw new IllegalArgumentException("You must confirm the parcel contains no prohibited items under Ghanaian law");
+        }
         GeoDistance.validateCoordinates(request.pickupLat(), request.pickupLng());
         GeoDistance.validateCoordinates(request.dropoffLat(), request.dropoffLng());
 
@@ -223,6 +226,7 @@ public class DeliveryService implements DeliveryDispatchPort {
                 passwordEncoder.encode(pickupCode),
                 passwordEncoder.encode(deliveryOtp)
         );
+        order.recordProhibitedItemsAttestation(requesterId, clock.instant());
 
         DeliveryOrderEntity saved = orderRepository.save(order);
         if (saved.getStatus() == OrderStatus.SEARCHING_RUNNER) {
