@@ -136,6 +136,10 @@ public class PaymentTransactionEntity {
         this.updatedAt = Instant.now();
     }
 
+    public boolean isSettled() {
+        return this.status == PaymentStatus.SUCCESS || this.status == PaymentStatus.CREDITED_TO_WALLET;
+    }
+
     public void markSuccess(String providerReference, String gatewayResponse, UUID ledgerEntryId) {
         this.status = PaymentStatus.SUCCESS;
         if (providerReference != null && !providerReference.isBlank()) {
@@ -150,8 +154,22 @@ public class PaymentTransactionEntity {
         this.updatedAt = now;
     }
 
+    public void markCreditedToWallet(String providerReference, String gatewayResponse, UUID ledgerEntryId) {
+        this.status = PaymentStatus.CREDITED_TO_WALLET;
+        if (providerReference != null && !providerReference.isBlank()) {
+            this.providerReference = providerReference;
+        }
+        this.gatewayResponse = truncate(gatewayResponse, 240);
+        this.failureReason = null;
+        this.ledgerEntryId = ledgerEntryId;
+        Instant now = Instant.now();
+        this.verifiedAt = now;
+        this.settledAt = now;
+        this.updatedAt = now;
+    }
+
     public void markPending(String gatewayResponse) {
-        if (this.status == PaymentStatus.SUCCESS) {
+        if (isSettled()) {
             return;
         }
         this.status = PaymentStatus.PENDING;
@@ -160,7 +178,7 @@ public class PaymentTransactionEntity {
     }
 
     public void markFailed(String reason, String gatewayResponse) {
-        if (this.status == PaymentStatus.SUCCESS) {
+        if (isSettled()) {
             return;
         }
         this.status = PaymentStatus.FAILED;
@@ -171,7 +189,7 @@ public class PaymentTransactionEntity {
     }
 
     public void markAbandoned(String gatewayResponse) {
-        if (this.status == PaymentStatus.SUCCESS) {
+        if (isSettled()) {
             return;
         }
         this.status = PaymentStatus.ABANDONED;

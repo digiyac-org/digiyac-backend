@@ -206,7 +206,7 @@ public class LedgerService implements WalletFacade {
             return existing.get().toReceipt();
         }
 
-        WalletAccountEntity available = getOrCreateUserAccount(userId, AccountType.USER_AVAILABLE, amount.currency());
+        WalletAccountEntity available = getOrCreateUserAccountForUpdate(userId, AccountType.USER_AVAILABLE, amount.currency());
         if (available.getBalanceMinor() < amount.amountMinor()) {
             throw DomainException.conflict("Insufficient available balance for withdrawal");
         }
@@ -257,6 +257,28 @@ public class LedgerService implements WalletFacade {
                 "Reversed failed payout " + payoutId,
                 List.of(
                         new PostingLine(locked, PostingDirection.DEBIT, amount.amountMinor()),
+                        new PostingLine(available, PostingDirection.CREDIT, amount.amountMinor())
+                )
+        );
+    }
+
+    @Override
+    @Transactional
+    public LedgerReceipt reverseSettledWithdrawal(UUID withdrawalId, UUID userId, Money amount, String withdrawalReference) {
+        requirePositive(amount);
+        if (withdrawalReference == null || withdrawalReference.isBlank()) {
+            throw new IllegalArgumentException("withdrawalReference must not be blank");
+        }
+        WalletAccountEntity clearing = getOrCreateSystemAccount(AccountType.SYSTEM_GATEWAY_CLEARING, amount.currency());
+        WalletAccountEntity available = getOrCreateUserAccount(userId, AccountType.USER_AVAILABLE, amount.currency());
+
+        return postBalancedEntry(
+                "WITHDRAWAL_SETTLED_REVERSAL:" + withdrawalReference,
+                LedgerReferenceType.PAYOUT_REVERSED,
+                withdrawalId,
+                "Reversed settled payout " + withdrawalReference,
+                List.of(
+                        new PostingLine(clearing, PostingDirection.DEBIT, amount.amountMinor()),
                         new PostingLine(available, PostingDirection.CREDIT, amount.amountMinor())
                 )
         );
@@ -374,6 +396,12 @@ public class LedgerService implements WalletFacade {
 
     private WalletAccountEntity getOrCreateUserAccount(UUID userId, AccountType type, String currency) {
         return accountRepository.findByOwnerUserIdAndAccountTypeAndCurrency(userId, type, currency)
+                .orElseGet(() -> accountRepository.save(
+                        new WalletAccountEntity(userId, type, currency, defaultDebtLimitMinor)));
+    }
+
+    private WalletAccountEntity getOrCreateUserAccountForUpdate(UUID userId, AccountType type, String currency) {
+        return accountRepository.findForUpdateByOwnerUserIdAndAccountTypeAndCurrency(userId, type, currency)
                 .orElseGet(() -> accountRepository.save(
                         new WalletAccountEntity(userId, type, currency, defaultDebtLimitMinor)));
     }

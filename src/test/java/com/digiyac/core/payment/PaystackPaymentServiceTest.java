@@ -29,6 +29,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
+import org.springframework.http.HttpStatus;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.SimpleTransactionStatus;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -37,6 +41,7 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -230,5 +235,143 @@ class PaystackPaymentServiceTest {
         assertEquals("MTN", PayoutChannel.MTN_MOMO.getPaystackBankCode());
         assertEquals("VOD", PayoutChannel.TELECEL_CASH.getPaystackBankCode());
         assertEquals("ATL", PayoutChannel.AT_MONEY.getPaystackBankCode());
+    }
+
+    @Test
+    void creditsCustomerWalletWhenDuplicateEscrowPaymentSucceedsOnPaystack() {
+        UUID orderId = UUID.randomUUID();
+        PaymentTransactionEntity tx = new PaymentTransactionEntity(
+                "DGY-ESC-DUP00001", userId, PaymentPurpose.ORDER_ESCROW, PaymentChannel.MTN_MOMO, orderId, 3000L, "GHS", "ama@example.com", "0241234567"
+        );
+        when(paymentRepository.findByReference("DGY-ESC-DUP00001")).thenReturn(Optional.of(tx));
+        when(paymentRepository.existsByDeliveryOrderIdAndPurposeAndStatus(orderId, PaymentPurpose.ORDER_ESCROW, PaymentStatus.SUCCESS)).thenReturn(true);
+        when(paystackClient.verifyTransaction("DGY-ESC-DUP00001"))
+                .thenReturn(new PaystackClient.VerifyTransactionResult("DGY-ESC-DUP00001", "success", 3000L, "GHS", "ama@example.com", "mobile_money", "Approved", "777"));
+        when(walletFacade.creditWalletTopUp(eq("PAYSTACK_ESCROW_FALLBACK:DGY-ESC-DUP00001"), any(), eq(userId), eq(Money.ofMinor(3000L, "GHS"))))
+                .thenReturn(new LedgerReceipt(UUID.randomUUID(), "PAYSTACK_ESCROW_FALLBACK:DGY-ESC-DUP00001", LedgerReferenceType.WALLET_TOPUP, UUID.randomUUID(), Instant.now()));
+
+        PaymentTransactionResponse res = service.verifyAndSettle("DGY-ESC-DUP00001", user);
+
+        assertEquals(PaymentStatus.CREDITED_TO_WALLET, res.status());
+        assertTrue(res.gatewayResponse().contains("Credited to wallet"));
+        verify(walletFacade, Mockito.times(1)).creditWalletTopUp(eq("PAYSTACK_ESCROW_FALLBACK:DGY-ESC-DUP00001"), any(), eq(userId), eq(Money.ofMinor(3000L, "GHS")));
+        verify(walletFacade, never()).lockOrderEscrow(anyString(), any(), any());
+        verify(deliveryService, never()).confirmEscrowPayment(any());
+
+        // Subsequent verifyAndSettle must return immediately without double-crediting
+        PaymentTransactionResponse second = service.verifyAndSettle("DGY-ESC-DUP00001", user);
+        assertEquals(PaymentStatus.CREDITED_TO_WALLET, second.status());
+        verify(paystackClient, Mockito.times(1)).verifyTransaction("DGY-ESC-DUP00001");
+        verify(walletFacade, Mockito.times(1)).creditWalletTopUp(anyString(), any(), any(), any());
+    }
+
+    @Test
+    void creditsCustomerWalletWhenEscrowPaymentSucceedsAfterOrderWasCancelled() {
+        UUID orderId = UUID.randomUUID();
+        PaymentTransactionEntity tx = new PaymentTransactionEntity(
+                "DGY-ESC-CANC0001", userId, PaymentPurpose.ORDER_ESCROW, PaymentChannel.CARD, orderId, 3000L, "GHS", "ama@example.com", null
+        );
+        when(paymentRepository.findByReference("DGY-ESC-CANC0001")).thenReturn(Optional.of(tx));
+        when(paymentRepository.existsByDeliveryOrderIdAndPurposeAndStatus(orderId, PaymentPurpose.ORDER_ESCROW, PaymentStatus.SUCCESS)).thenReturn(false);
+        when(paystackClient.verifyTransaction("DGY-ESC-CANC0001"))
+                .thenReturn(new PaystackClient.VerifyTransactionResult("DGY-ESC-CANC0001", "success", 3000L, "GHS", "ama@example.com", "card", "Approved", "778"));
+        when(deliveryService.confirmEscrowPayment(orderId))
+                .thenThrow(DomainException.conflict("Order is not awaiting escrow payment"));
+        when(walletFacade.creditWalletTopUp(eq("PAYSTACK_ESCROW_FALLBACK:DGY-ESC-CANC0001"), any(), eq(userId), eq(Money.ofMinor(3000L, "GHS"))))
+                .thenReturn(new LedgerReceipt(UUID.randomUUID(), "PAYSTACK_ESCROW_FALLBACK:DGY-ESC-CANC0001", LedgerReferenceType.WALLET_TOPUP, UUID.randomUUID(), Instant.now()));
+
+        PaymentTransactionResponse res = service.verifyAndSettle("DGY-ESC-CANC0001", user);
+
+        assertEquals(PaymentStatus.CREDITED_TO_WALLET, res.status());
+        assertTrue(res.gatewayResponse().contains("Credited to wallet"));
+        verify(walletFacade, Mockito.times(1)).creditWalletTopUp(eq("PAYSTACK_ESCROW_FALLBACK:DGY-ESC-CANC0001"), any(), eq(userId), eq(Money.ofMinor(3000L, "GHS")));
+        verify(walletFacade, never()).lockOrderEscrow(anyString(), any(), any());
+
+        // Subsequent verifyAndSettle must return immediately without double-crediting
+        PaymentTransactionResponse second = service.verifyAndSettle("DGY-ESC-CANC0001", user);
+        assertEquals(PaymentStatus.CREDITED_TO_WALLET, second.status());
+        verify(paystackClient, Mockito.times(1)).verifyTransaction("DGY-ESC-CANC0001");
+        verify(walletFacade, Mockito.times(1)).creditWalletTopUp(anyString(), any(), any(), any());
+    }
+
+    @Test
+    void retriesWebhookWhenPreviousAttemptFailedAndTransitionsToProcessed() {
+        byte[] body = "{\"event\":\"charge.success\",\"data\":{\"id\":99,\"reference\":\"DGY-TOP-RETRY99\"}}".getBytes(StandardCharsets.UTF_8);
+        String sig = PaystackSignatureVerifier.computeHmacSha512Hex(body, SECRET);
+        PaymentWebhookEventEntity failedEvent = new PaymentWebhookEventEntity(
+                "charge.success:DGY-TOP-RETRY99:99", "charge.success", "DGY-TOP-RETRY99", true, "FAILED");
+        when(webhookRepository.findByEventKey("charge.success:DGY-TOP-RETRY99:99"))
+                .thenReturn(Optional.of(failedEvent));
+
+        PaymentTransactionEntity tx = new PaymentTransactionEntity(
+                "DGY-TOP-RETRY99", userId, PaymentPurpose.WALLET_TOPUP, PaymentChannel.MTN_MOMO, null, 2500L, "GHS", "ama@example.com", "0241234567"
+        );
+        when(paymentRepository.findByReference("DGY-TOP-RETRY99")).thenReturn(Optional.of(tx));
+        when(paystackClient.verifyTransaction("DGY-TOP-RETRY99"))
+                .thenReturn(new PaystackClient.VerifyTransactionResult("DGY-TOP-RETRY99", "success", 2500L, "GHS", "ama@example.com", "mobile_money", "Approved", "999"));
+        when(walletFacade.creditWalletTopUp(eq("PAYSTACK_TOPUP:DGY-TOP-RETRY99"), any(), eq(userId), eq(Money.ofMinor(2500L, "GHS"))))
+                .thenReturn(new LedgerReceipt(UUID.randomUUID(), "PAYSTACK_TOPUP:DGY-TOP-RETRY99", LedgerReferenceType.WALLET_TOPUP, UUID.randomUUID(), Instant.now()));
+
+        String result = service.handleWebhook(body, sig);
+
+        assertEquals("PROCESSED", result);
+        assertEquals("PROCESSED", failedEvent.getProcessingStatus());
+        assertEquals(PaymentStatus.SUCCESS, tx.getStatus());
+        verify(paystackClient, Mockito.times(1)).verifyTransaction("DGY-TOP-RETRY99");
+        verify(walletFacade, Mockito.times(1)).creditWalletTopUp(eq("PAYSTACK_TOPUP:DGY-TOP-RETRY99"), any(), eq(userId), eq(Money.ofMinor(2500L, "GHS")));
+    }
+
+    @Test
+    void commitsFailedAuditTransactionInRequiresNewBeforeThrowingOnMismatch() {
+        PlatformTransactionManager txManager = Mockito.mock(PlatformTransactionManager.class);
+        SimpleTransactionStatus status = new SimpleTransactionStatus();
+        when(txManager.getTransaction(any(TransactionDefinition.class))).thenReturn(status);
+
+        PaystackProperties props = new PaystackProperties(
+                SECRET, "", "https://api.paystack.co", "GHS", "http://localhost:3000/payment/callback", 5000, 15000, 2000, 500000
+        );
+        PaystackPaymentService txService = new PaystackPaymentService(
+                paymentRepository, webhookRepository, paystackClient, new PaystackSignatureVerifier(props),
+                props, identityFacade, walletFacade, deliveryService, payoutService, new ObjectMapper(), txManager
+        );
+
+        PaymentTransactionEntity tx = new PaymentTransactionEntity(
+                "DGY-TOP-AUDIT01", userId, PaymentPurpose.WALLET_TOPUP, PaymentChannel.CARD, null, 5000L, "GHS", "ama@example.com", null
+        );
+        when(paymentRepository.findByReference("DGY-TOP-AUDIT01")).thenReturn(Optional.of(tx));
+        when(paymentRepository.saveAndFlush(any(PaymentTransactionEntity.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(paystackClient.verifyTransaction("DGY-TOP-AUDIT01"))
+                .thenReturn(new PaystackClient.VerifyTransactionResult("DGY-TOP-AUDIT01", "success", 4000L, "GHS", "ama@example.com", "card", "Approved", "113"));
+
+        assertThrows(DomainException.class, () -> txService.verifyAndSettle("DGY-TOP-AUDIT01", user));
+        assertEquals(PaymentStatus.FAILED, tx.getStatus());
+        verify(paymentRepository).saveAndFlush(tx);
+        verify(txManager).commit(status);
+    }
+
+    @Test
+    void blocksTravelerRunnerFromInitializingOrViewingOrderEscrowPayment() {
+        UUID orderId = UUID.randomUUID();
+        UUID travelerId = UUID.randomUUID();
+        AuthenticatedUser traveler = new AuthenticatedUser(travelerId, UserRole.RUNNER, UUID.randomUUID(), "+233245555555");
+
+        when(identityFacade.requireActiveUser(travelerId)).thenReturn(new UserSummary(
+                travelerId, UUID.randomUUID(), "Kofi Traveler", "+233245555555", "kofi@example.com", UserRole.RUNNER, AccountTier.STANDARD, false
+        ));
+        when(deliveryService.getOrder(orderId, traveler)).thenReturn(new DeliveryOrderResponse(
+                orderId, "DGY-CORR1", UUID.randomUUID(), userId, travelerId, "Accra", "Kumasi",
+                5.6, -0.2, 6.68, -1.62, "Receiver", "Laptop", PaymentMode.ESCROW, "GHS", 5000L,
+                OrderStatus.AWAITING_PAYMENT, null, null, null, Instant.now()
+        ));
+
+        DomainException initEx = assertThrows(DomainException.class, () -> service.initializePayment(
+                traveler,
+                new InitializePaymentRequest(PaymentPurpose.ORDER_ESCROW, PaymentChannel.MTN_MOMO, null, orderId, "kofi@example.com", "0245555555")
+        ));
+        assertEquals(HttpStatus.FORBIDDEN, initEx.getStatus());
+
+        DomainException viewEx = assertThrows(DomainException.class, () ->
+                service.latestEscrowPaymentForOrder(orderId, traveler));
+        assertEquals(HttpStatus.FORBIDDEN, viewEx.getStatus());
     }
 }

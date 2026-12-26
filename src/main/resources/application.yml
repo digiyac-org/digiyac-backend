@@ -58,6 +58,11 @@ digiyac:
       phone: ${SUPER_ADMIN_PHONE:+233200000001}
       full-name: ${SUPER_ADMIN_FULL_NAME:DIGIYAC Lead Admin}
       password: ${SUPER_ADMIN_PASSWORD:}
+  payments:
+    sandbox-checkout-enabled: ${DIGIYAC_SANDBOX_CHECKOUT_ENABLED:false}
+  dispatch:
+    search-timeout-minutes: ${DIGIYAC_DISPATCH_SEARCH_TIMEOUT_MINUTES:10}
+    payment-timeout-minutes: ${DIGIYAC_DISPATCH_PAYMENT_TIMEOUT_MINUTES:30}
   paystack:
     secret-key: ${PAYSTACK_SECRET_KEY:}
     webhook-secret: ${PAYSTACK_WEBHOOK_SECRET:}

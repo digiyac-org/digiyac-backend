@@ -197,7 +197,11 @@ public class DeliveryOrderEntity {
         if (this.status != OrderStatus.AWAITING_PAYMENT) {
             throw DomainException.conflict("Order is not awaiting escrow payment");
         }
-        this.status = OrderStatus.SEARCHING_RUNNER;
+        if (this.fulfillmentMode == FulfillmentMode.CORRIDOR_TRIP) {
+            this.status = OrderStatus.ASSIGNED;
+        } else {
+            this.status = OrderStatus.SEARCHING_RUNNER;
+        }
         this.updatedAt = Instant.now();
     }
 
@@ -296,6 +300,7 @@ public class DeliveryOrderEntity {
 
     public UUID getId() { return id; }
     public void setIdForTest(UUID id) { this.id = id; }
+    public void setCreatedAtForTest(Instant createdAt) { this.createdAt = createdAt; }
     public String getTrackingCode() { return trackingCode; }
     public UUID getUniversityId() { return universityId; }
     public UUID getRequesterId() { return requesterId; }

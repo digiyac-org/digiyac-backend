@@ -28,5 +28,7 @@ public interface WalletFacade {
 
     LedgerReceipt reverseFailedWithdrawal(String idempotencyKey, UUID payoutId, UUID userId, Money amount);
 
+    LedgerReceipt reverseSettledWithdrawal(UUID withdrawalId, UUID userId, Money amount, String withdrawalReference);
+
     PlatformFinanceSnapshot getPlatformFinanceSnapshot(String currency);
 }
