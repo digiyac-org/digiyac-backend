@@ -453,4 +453,29 @@ class DeliveryServiceTest {
         assertThat(orders.get(awaitingOrder.order().id()).getStatus()).isEqualTo(OrderStatus.CANCELLED);
         assertThat(publishedEvents).containsExactly(new OrderCancelledEvent(awaitingOrder.order().id()));
     }
+
+    @Test
+    void corridorTripEscrowConfirmationTransitionsToAssignedWithoutDispatchBroadcastAndBlocksLocalAccept() {
+        OrderCreatedResponse created = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "KNUST Gate", "UG Legon",
+                6.6745, -1.5716, 5.6506, -0.1962,
+                "Kwesi", "+233247777777", "Inter-city parcel",
+                PaymentMode.ESCROW
+        ));
+        UUID orderId = created.order().id();
+        UUID travelerId = UUID.randomUUID();
+        orders.get(orderId).attachCorridorTrip(UUID.randomUUID(), ParcelSize.SMALL_BOX, travelerId);
+        publishedEvents.clear();
+
+        DeliveryOrderResponse confirmed = deliveryService.confirmEscrowPayment(orderId);
+        assertThat(confirmed.status()).isEqualTo(OrderStatus.ASSIGNED);
+        assertThat(confirmed.runnerId()).isEqualTo(travelerId);
+        assertThat(publishedEvents).isEmpty();
+
+        assertThatThrownBy(() -> deliveryService.acceptOrder(orderId, runnerId))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.CONFLICT))
+                .hasMessageContaining("Corridor trip");
+    }
 }

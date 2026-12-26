@@ -52,7 +52,8 @@ class LedgerServiceTest {
                         accounts.put(a.getId(), a);
                         yield a;
                     }
-                    case "findByOwnerUserIdAndAccountTypeAndCurrency" -> accounts.values().stream()
+                    case "findByOwnerUserIdAndAccountTypeAndCurrency",
+                         "findForUpdateByOwnerUserIdAndAccountTypeAndCurrency" -> accounts.values().stream()
                             .filter(a -> args[0].equals(a.getOwnerUserId())
                                     && a.getAccountType() == args[1]
                                     && a.getCurrency().equals(args[2]))
@@ -217,6 +218,32 @@ class LedgerServiceTest {
 
         assertThat(ledgerService.getPlatformFinanceSnapshot("NGN").escrowHeldMinor()).isZero();
         assertThat(ledgerService.getOrCreateUserWallet(senderId, "NGN").availableBalanceMinor()).isEqualTo(75_000L);
+        assertEveryLedgerEntryIsBalanced();
+    }
+
+    @Test
+    void reverseSettledWithdrawalRestoresAvailableBalanceAndClearingIdempotently() {
+        UUID userId = UUID.randomUUID();
+        UUID payoutId = UUID.randomUUID();
+        Money amount = Money.ofMinor(50_000L, "GHS");
+
+        ledgerService.creditWalletTopUp("TOPUP:rev", UUID.randomUUID(), userId, amount);
+        ledgerService.initiateWithdrawalHold("HOLD:rev", payoutId, userId, amount);
+        ledgerService.finalizeWithdrawal("SETTLE:rev", payoutId, userId, amount);
+
+        assertThat(ledgerService.getOrCreateUserWallet(userId, "GHS").availableBalanceMinor()).isZero();
+        assertThat(ledgerService.getOrCreateUserWallet(userId, "GHS").lockedBalanceMinor()).isZero();
+
+        LedgerReceipt r1 = ledgerService.reverseSettledWithdrawal(payoutId, userId, amount, "DGY-WDL-REV01");
+        LedgerReceipt r2 = ledgerService.reverseSettledWithdrawal(payoutId, userId, amount, "DGY-WDL-REV01");
+        assertThat(r2.ledgerEntryId()).isEqualTo(r1.ledgerEntryId());
+        assertThat(r1.idempotencyKey()).isEqualTo("WITHDRAWAL_SETTLED_REVERSAL:DGY-WDL-REV01");
+        assertThat(r1.referenceId()).isEqualTo(payoutId);
+
+        WalletSummaryResponse restored = ledgerService.getOrCreateUserWallet(userId, "GHS");
+        assertThat(restored.availableBalanceMinor()).isEqualTo(50_000L);
+        assertThat(restored.lockedBalanceMinor()).isZero();
+        assertThat(ledgerService.getPlatformFinanceSnapshot("GHS").gatewayClearingMinor()).isEqualTo(50_000L);
         assertEveryLedgerEntryIsBalanced();
     }
 

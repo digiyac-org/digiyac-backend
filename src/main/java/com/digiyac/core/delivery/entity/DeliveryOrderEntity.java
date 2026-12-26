@@ -197,7 +197,11 @@ public class DeliveryOrderEntity {
         if (this.status != OrderStatus.AWAITING_PAYMENT) {
             throw DomainException.conflict("Order is not awaiting escrow payment");
         }
-        this.status = OrderStatus.SEARCHING_RUNNER;
+        if (this.fulfillmentMode == FulfillmentMode.CORRIDOR_TRIP) {
+            this.status = OrderStatus.ASSIGNED;
+        } else {
+            this.status = OrderStatus.SEARCHING_RUNNER;
+        }
         this.updatedAt = Instant.now();
     }
 
