@@ -200,7 +200,8 @@ class PaystackPaymentServiceTest {
                 .thenReturn(new LedgerReceipt(UUID.randomUUID(), "PAYSTACK_ESCROW:" + orderId, LedgerReferenceType.ORDER_ESCROW_LOCK, orderId, Instant.now()));
         when(deliveryService.confirmEscrowPayment(orderId)).thenReturn(new DeliveryOrderResponse(
                 orderId, "DGY-ORDER1", UUID.randomUUID(), userId, null, "A", "B", 4.9, -1.75, 4.91, -1.76,
-                "Kofi", "Pkg", PaymentMode.ESCROW, "GHS", 3000L, OrderStatus.SEARCHING_RUNNER, null, null, null, Instant.now()
+                "Kofi", "Pkg", PaymentMode.ESCROW, "GHS", 3000L, OrderStatus.SEARCHING_RUNNER, null, null, null, Instant.now(),
+                true, Instant.now()
         ));
 
         PaymentTransactionResponse res = service.verifyAndSettle("DGY-ESC-11223344", user);
@@ -361,7 +362,8 @@ class PaystackPaymentServiceTest {
         when(deliveryService.getOrder(orderId, traveler)).thenReturn(new DeliveryOrderResponse(
                 orderId, "DGY-CORR1", UUID.randomUUID(), userId, travelerId, "Accra", "Kumasi",
                 5.6, -0.2, 6.68, -1.62, "Receiver", "Laptop", PaymentMode.ESCROW, "GHS", 5000L,
-                OrderStatus.AWAITING_PAYMENT, null, null, null, Instant.now()
+                OrderStatus.AWAITING_PAYMENT, null, null, null, Instant.now(),
+                true, Instant.now()
         ));
 
         DomainException initEx = assertThrows(DomainException.class, () -> service.initializePayment(

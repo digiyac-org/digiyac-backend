@@ -181,7 +181,7 @@ class DeliveryServiceTest {
                 "Engineering Block B", "Moremi Hall Gate",
                 6.5179, 3.3967, 6.5194, 3.3988,
                 "Ada (Friend)", "+2348012345678", "Hostel keys & notes",
-                PaymentMode.ESCROW
+                PaymentMode.ESCROW, true
         ));
 
         UUID orderId = created.order().id();
@@ -225,7 +225,7 @@ class DeliveryServiceTest {
                 "Main Gate", "Hostel C",
                 6.5179, 3.3967, 6.5180, 3.3968,
                 "Tunde (Friend)", "+2348099", "Lunch pack",
-                PaymentMode.PAY_ON_DELIVERY
+                PaymentMode.PAY_ON_DELIVERY, true
         ));
 
         UUID orderId = created.order().id();
@@ -269,7 +269,7 @@ class DeliveryServiceTest {
                 "Library", "Hostel A",
                 6.5179, 3.3967, 6.5194, 3.3988,
                 "Kofi", "+233241111111", "Textbooks",
-                PaymentMode.ESCROW
+                PaymentMode.ESCROW, true
         ));
         UUID orderId = created.order().id();
         assertThat(created.order().status()).isEqualTo(OrderStatus.AWAITING_PAYMENT);
@@ -304,7 +304,7 @@ class DeliveryServiceTest {
                 "Library", "Hostel A",
                 6.5179, 3.3967, 6.5194, 3.3988,
                 "Kofi", "+233241111111", "Textbooks",
-                PaymentMode.ESCROW
+                PaymentMode.ESCROW, true
         ));
         UUID orderId = created.order().id();
         UUID otherUserId = UUID.randomUUID();
@@ -340,7 +340,7 @@ class DeliveryServiceTest {
                 "Main Gate", "Hostel D",
                 6.5179, 3.3967, 6.5185, 3.3972,
                 "Esi", "+233244444444", "Charger",
-                PaymentMode.ESCROW
+                PaymentMode.ESCROW, true
         ));
         UUID orderId = escrowOrder.order().id();
 
@@ -392,14 +392,14 @@ class DeliveryServiceTest {
                 "Main Gate", "Hostel E",
                 6.5179, 3.3967, 6.5185, 3.3972,
                 "Kwame", "+233245555555", "Books",
-                PaymentMode.PAY_ON_DELIVERY
+                PaymentMode.PAY_ON_DELIVERY, true
         ));
         OrderCreatedResponse secondOrder = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
                 campusId, null, null,
                 "Main Gate", "Hostel F",
                 6.5179, 3.3967, 6.5185, 3.3972,
                 "Abena", "+233246666666", "Food",
-                PaymentMode.PAY_ON_DELIVERY
+                PaymentMode.PAY_ON_DELIVERY, true
         ));
         publishedEvents.clear();
 
@@ -432,14 +432,14 @@ class DeliveryServiceTest {
                 "Main Gate", "Hostel B",
                 6.5179, 3.3967, 6.5185, 3.3972,
                 "Ama", "+233242222222", "Parcel 1",
-                PaymentMode.PAY_ON_DELIVERY
+                PaymentMode.PAY_ON_DELIVERY, true
         ));
         OrderCreatedResponse awaitingOrder = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
                 campusId, null, null,
                 "Main Gate", "Hostel C",
                 6.5179, 3.3967, 6.5185, 3.3972,
                 "Yaw", "+233243333333", "Parcel 2",
-                PaymentMode.ESCROW
+                PaymentMode.ESCROW, true
         ));
         publishedEvents.clear();
 
@@ -505,7 +505,7 @@ class DeliveryServiceTest {
                 "KNUST Gate", "UG Legon",
                 6.6745, -1.5716, 5.6506, -0.1962,
                 "Kwesi", "+233247777777", "Inter-city parcel",
-                PaymentMode.ESCROW
+                PaymentMode.ESCROW, true
         ));
         UUID orderId = created.order().id();
         UUID travelerId = UUID.randomUUID();
@@ -530,7 +530,7 @@ class DeliveryServiceTest {
                 "Main Gate", "Hostel C",
                 6.5179, 3.3967, 6.5180, 3.3968,
                 "Kojo", "+233249990001", "Lunch",
-                PaymentMode.PAY_ON_DELIVERY
+                PaymentMode.PAY_ON_DELIVERY, true
         ));
         cashBlockedRunnerIds.add(runnerId);
 
@@ -544,7 +544,7 @@ class DeliveryServiceTest {
                 "Library", "Hostel Z",
                 6.5179, 3.3967, 6.5180, 3.3968,
                 "Abena", "+233249990002", "Notes",
-                PaymentMode.ESCROW
+                PaymentMode.ESCROW, true
         ));
         UUID orderId = escrowOrder.order().id();
         deliveryService.confirmEscrowPayment(orderId);
@@ -572,7 +572,7 @@ class DeliveryServiceTest {
                 "Library", "Hostel Y",
                 6.5179, 3.3967, 6.5180, 3.3968,
                 "Abena", "+233249990003", "Book",
-                PaymentMode.ESCROW
+                PaymentMode.ESCROW, true
         ));
         UUID freshId = fresh.order().id();
         deliveryService.confirmEscrowPayment(freshId);
@@ -599,7 +599,7 @@ class DeliveryServiceTest {
                 "Main Gate", "Hostel 1",
                 6.5179, 3.3967, 6.5185, 3.3972,
                 "Ama", "+233241110001", "Parcel A",
-                PaymentMode.ESCROW
+                PaymentMode.ESCROW, true
         ));
         UUID cancelId = lockedCancel.order().id();
         deliveryService.confirmEscrowPayment(cancelId);
@@ -615,7 +615,7 @@ class DeliveryServiceTest {
                 "Main Gate", "Hostel 2",
                 6.5179, 3.3967, 6.5185, 3.3972,
                 "Yaw", "+233241110002", "Parcel B",
-                PaymentMode.ESCROW
+                PaymentMode.ESCROW, true
         ));
         UUID expireId = lockedExpire.order().id();
         deliveryService.confirmEscrowPayment(expireId);
@@ -636,5 +636,32 @@ class DeliveryServiceTest {
         assertThat(later.expireStaleOrders()).isEqualTo(1);
         assertThat(orders.get(expireId).getStatus()).isEqualTo(OrderStatus.REFUNDED);
         assertThat(refundedOrderIds).contains(expireId);
+    }
+
+    @Test
+    void createOrderRequiresAndPersistsProhibitedItemsAttestation() {
+        assertThatThrownBy(() -> deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "Main Gate", "Hostel A",
+                6.5179, 3.3967, 6.5185, 3.3972,
+                "Ama", "+233241110009", "Unconfirmed parcel",
+                PaymentMode.ESCROW,
+                false
+        )))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("prohibited items");
+        assertThat(orders).isEmpty();
+
+        OrderCreatedResponse created = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "Main Gate", "Hostel A",
+                6.5179, 3.3967, 6.5185, 3.3972,
+                "Ama", "+233241110009", "Confirmed books",
+                PaymentMode.ESCROW,
+                true
+        ));
+        assertThat(created.order().prohibitedItemsConfirmed()).isTrue();
+        assertThat(created.order().prohibitedItemsConfirmedAt()).isNotNull();
+        assertThat(orders.get(created.order().id()).getProhibitedItemsConfirmedBy()).isEqualTo(senderId);
     }
 }

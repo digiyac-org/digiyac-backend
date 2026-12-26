@@ -241,6 +241,7 @@ public class TravelerTripService {
                 passwordEncoder.encode(deliveryOtp)
         );
         order.attachCorridorTrip(trip.getId(), request.parcelSize(), trip.getTravelerUserId());
+        order.recordProhibitedItemsAttestation(senderUserId, clock.instant());
         DeliveryOrderEntity savedOrder = orderRepository.save(order);
 
         return new OrderCreatedResponse(DeliveryOrderResponse.from(savedOrder), pickupCode, deliveryOtp);

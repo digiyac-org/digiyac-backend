@@ -28,7 +28,9 @@ public record DeliveryOrderResponse(
         String pickupPhotoUrl,
         Instant arrivedDropoffAt,
         Instant deliveredAt,
-        Instant createdAt
+        Instant createdAt,
+        boolean prohibitedItemsConfirmed,
+        Instant prohibitedItemsConfirmedAt
 ) {
     public static DeliveryOrderResponse from(DeliveryOrderEntity e) {
         return new DeliveryOrderResponse(
@@ -52,7 +54,9 @@ public record DeliveryOrderResponse(
                 e.getPickupPhotoUrl(),
                 e.getArrivedDropoffAt(),
                 e.getDeliveredAt(),
-                e.getCreatedAt()
+                e.getCreatedAt(),
+                e.isProhibitedItemsConfirmed(),
+                e.getProhibitedItemsConfirmedAt()
         );
     }
 }

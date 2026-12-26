@@ -220,4 +220,25 @@ class TravelerTripServiceTest {
         assertThat(trips.get(trip.id()).getStatus()).isEqualTo(TravelerTripStatus.OPEN);
         assertThat(trips.get(trip.id()).getAvailableSlots()).isEqualTo(1);
     }
+
+    @Test
+    void corridorBookingPersistsAttestationAndRejectsDuplicateTripCancellation() {
+        TravelerTripResponse trip = service.createTrip(travelerId, new CreateTravelerTripRequest(
+                ttuId, "Takoradi", "Accra", "Takoradi VIP", "Circle VIP",
+                now.plusSeconds(7200), ParcelSize.SMALL_BOX, 2, 4_000L, "VIP"
+        ));
+
+        OrderCreatedResponse booking = service.bookTrip(trip.id(), senderId, new BookCorridorTripRequest(
+                "Ama Accra", "+233249000444", "Books", ParcelSize.ENVELOPE, true
+        ));
+        assertThat(booking.order().prohibitedItemsConfirmed()).isTrue();
+        assertThat(booking.order().prohibitedItemsConfirmedAt()).isEqualTo(now);
+        assertThat(orders.get(booking.order().id()).getProhibitedItemsConfirmedBy()).isEqualTo(senderId);
+
+        TravelerTripResponse cancelled = service.cancelTrip(trip.id(), travelerId);
+        assertThat(cancelled.status()).isEqualTo(TravelerTripStatus.CANCELLED);
+        assertThatThrownBy(() -> service.cancelTrip(trip.id(), travelerId))
+                .isInstanceOf(DomainException.class)
+                .hasMessageContaining("already CANCELLED");
+    }
 }
