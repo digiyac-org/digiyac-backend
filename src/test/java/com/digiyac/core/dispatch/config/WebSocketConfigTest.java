@@ -32,6 +32,8 @@ class WebSocketConfigTest {
     private static final MessageChannel NO_OP_CHANNEL = (message, timeout) -> true;
 
     private UUID activeUserId;
+    private UUID authorizedOrderId;
+    private UUID unauthorizedOrderId;
     private UUID campusId;
     private AtomicBoolean suspended;
     private ChannelInterceptor interceptor;
@@ -39,6 +41,8 @@ class WebSocketConfigTest {
     @BeforeEach
     void setUp() {
         activeUserId = UUID.randomUUID();
+        authorizedOrderId = UUID.randomUUID();
+        unauthorizedOrderId = UUID.randomUUID();
         campusId = UUID.randomUUID();
         suspended = new AtomicBoolean(false);
 
@@ -61,8 +65,11 @@ class WebSocketConfigTest {
             }
         };
 
+        OrderChatSubscriptionAuthorizer chatAuthorizer = (userId, role, orderId) ->
+                userId.equals(activeUserId) && orderId.equals(authorizedOrderId);
+
         WebSocketConfig config = new WebSocketConfig(
-                jwtTokenService, identityFacade, List.of("http://localhost:3000"));
+                jwtTokenService, identityFacade, List.of("http://localhost:3000"), chatAuthorizer);
         interceptor = config.createInboundChannelInterceptor();
     }
 
@@ -105,6 +112,19 @@ class WebSocketConfigTest {
 
         Message<?> allowed = buildFrame(StompCommand.SUBSCRIBE, "/user/queue/offers", principal);
         assertThat(interceptor.preSend(allowed, NO_OP_CHANNEL)).isSameAs(allowed);
+
+        Message<?> allowedChatQueue = buildFrame(StompCommand.SUBSCRIBE, "/user/queue/chat", principal);
+        assertThat(interceptor.preSend(allowedChatQueue, NO_OP_CHANNEL)).isSameAs(allowedChatQueue);
+
+        Message<?> allowedOrderTopic = buildFrame(
+                StompCommand.SUBSCRIBE, "/topic/orders/" + authorizedOrderId + "/chat", principal);
+        assertThat(interceptor.preSend(allowedOrderTopic, NO_OP_CHANNEL)).isSameAs(allowedOrderTopic);
+
+        Message<?> forbiddenOrderTopic = buildFrame(
+                StompCommand.SUBSCRIBE, "/topic/orders/" + unauthorizedOrderId + "/chat", principal);
+        assertThatThrownBy(() -> interceptor.preSend(forbiddenOrderTopic, NO_OP_CHANNEL))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.FORBIDDEN));
 
         Message<?> otherQueue = buildFrame(StompCommand.SUBSCRIBE, "/topic/orders", principal);
         assertThatThrownBy(() -> interceptor.preSend(otherQueue, NO_OP_CHANNEL))

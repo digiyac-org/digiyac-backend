@@ -20,6 +20,8 @@ import com.digiyac.core.delivery.event.OrderCancelledEvent;
 import com.digiyac.core.delivery.event.OrderDeliveredEvent;
 import com.digiyac.core.delivery.event.OrderDisputedEvent;
 import com.digiyac.core.delivery.event.OrderReadyForDispatchEvent;
+import com.digiyac.core.delivery.port.DeliveryChatOrderView;
+import com.digiyac.core.delivery.port.DeliveryChatPort;
 import com.digiyac.core.delivery.port.DeliveryDispatchPort;
 import com.digiyac.core.delivery.port.DeliveryPricingPort;
 import com.digiyac.core.delivery.port.DeliverySettlementPort;
@@ -47,12 +49,13 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 
 @Service
 @Transactional(readOnly = true)
-public class DeliveryService implements DeliveryDispatchPort {
+public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
 
     static final double ARRIVAL_GEOFENCE_METERS = 50.0;
     private static final String TRACKING_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -531,6 +534,31 @@ public class DeliveryService implements DeliveryDispatchPort {
                 .stream()
                 .map(DeliveryService::toOpenDispatchView)
                 .toList();
+    }
+
+    @Override
+    public Optional<DeliveryChatOrderView> findOrderForChat(UUID orderId) {
+        return orderRepository.findById(orderId)
+                .map(DeliveryService::toChatOrderView);
+    }
+
+    @Override
+    public Optional<DeliveryChatOrderView> findOrderForChatByTrackingCode(String trackingCode) {
+        if (trackingCode == null || trackingCode.isBlank()) {
+            return Optional.empty();
+        }
+        return orderRepository.findByTrackingCode(trackingCode.trim().toUpperCase(Locale.ROOT))
+                .map(DeliveryService::toChatOrderView);
+    }
+
+    private static DeliveryChatOrderView toChatOrderView(DeliveryOrderEntity order) {
+        return new DeliveryChatOrderView(
+                order.getId(),
+                order.getTrackingCode(),
+                order.getRequesterId(),
+                order.getRunnerId(),
+                order.getStatus()
+        );
     }
 
     private static OpenDispatchOrderView toOpenDispatchView(DeliveryOrderEntity order) {
