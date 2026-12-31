@@ -57,7 +57,7 @@ class AdminKycServiceTest {
                         users.put(u.getId(), u);
                         yield u;
                     }
-                    case "findById" -> Optional.ofNullable(users.get((UUID) args[0]));
+                    case "findById", "findByIdForUpdate" -> Optional.ofNullable(users.get((UUID) args[0]));
                     case "findAllById" -> {
                         @SuppressWarnings("unchecked")
                         Iterable<UUID> ids = (Iterable<UUID>) args[0];
@@ -70,8 +70,16 @@ class AdminKycServiceTest {
                     case "findByPhone" -> users.values().stream()
                             .filter(u -> u.getPhone().equals(args[0]))
                             .findFirst();
+                    case "findIdByPhone" -> users.values().stream()
+                            .filter(u -> u.getPhone().equals(args[0]))
+                            .map(UserEntity::getId)
+                            .findFirst();
                     case "findByEmailIgnoreCase" -> users.values().stream()
                             .filter(u -> u.getEmail() != null && u.getEmail().equalsIgnoreCase((String) args[0]))
+                            .findFirst();
+                    case "findIdByEmailIgnoreCase" -> users.values().stream()
+                            .filter(u -> u.getEmail() != null && u.getEmail().equalsIgnoreCase((String) args[0]))
+                            .map(UserEntity::getId)
                             .findFirst();
                     case "existsByEmailIgnoreCase" -> users.values().stream()
                             .anyMatch(u -> u.getEmail() != null && u.getEmail().equalsIgnoreCase((String) args[0]));

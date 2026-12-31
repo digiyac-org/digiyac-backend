@@ -57,12 +57,17 @@ public class SecurityConfig {
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(HttpMethod.GET, "/api/v1/campuses", "/api/v1/campuses/**").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/v1/corridor/trips").permitAll()
-                        .requestMatchers(
-                                "/api/v1/system/ping",
-                                "/error",
+                        .requestMatchers(HttpMethod.POST,
                                 "/api/v1/auth/register",
                                 "/api/v1/auth/login",
                                 "/api/v1/auth/guest",
+                                "/api/v1/auth/refresh",
+                                "/api/v1/auth/password-reset/request",
+                                "/api/v1/auth/password-reset/confirm"
+                        ).permitAll()
+                        .requestMatchers(
+                                "/api/v1/system/ping",
+                                "/error",
                                 "/api/v1/deliveries/track/**",
                                 "/api/v1/payments/webhooks/paystack",
                                 "/ws/**",

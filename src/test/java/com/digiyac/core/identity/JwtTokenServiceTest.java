@@ -41,6 +41,14 @@ class JwtTokenServiceTest {
         assertThat(parsed.role()).isEqualTo(UserRole.CUSTOMER);
         assertThat(parsed.universityId()).isEqualTo(campusId);
         assertThat(parsed.phone()).isEmpty();
+
+        String versionedToken = service.issueToken(
+                new AuthenticatedUser(userId, UserRole.CUSTOMER, campusId, "+233241234567"), 3L);
+        var claims = service.parseAndVerifyClaims(versionedToken);
+        assertThat(claims.jti()).isNotBlank();
+        assertThat(claims.tokenVersion()).isEqualTo(3L);
+        assertThat(claims.issuedAt()).isEqualTo(now);
+        assertThat(claims.expiresAt()).isEqualTo(now.plusSeconds(3600));
     }
 
     @Test
@@ -67,6 +75,8 @@ class JwtTokenServiceTest {
         MockEnvironment noProfile = new MockEnvironment();
         MockEnvironment prodProfile = new MockEnvironment();
         prodProfile.setActiveProfiles("prod");
+        MockEnvironment mixedProdTestProfile = new MockEnvironment();
+        mixedProdTestProfile.setActiveProfiles("prod", "test");
 
         assertThatThrownBy(() -> new JwtTokenService(DEFAULT_DEV_SECRET, 3600, new ObjectMapper(), noProfile))
                 .isInstanceOf(IllegalStateException.class)
@@ -75,6 +85,9 @@ class JwtTokenServiceTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("Production startup blocked");
         assertThatThrownBy(() -> new JwtTokenService(DEFAULT_DEV_SECRET, 3600, new ObjectMapper(), prodProfile))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Production startup blocked");
+        assertThatThrownBy(() -> new JwtTokenService(DEFAULT_DEV_SECRET, 3600, new ObjectMapper(), mixedProdTestProfile))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("Production startup blocked");
 

@@ -8,6 +8,7 @@ import com.digiyac.core.identity.RunnerEligibility;
 import com.digiyac.core.identity.UserRole;
 import com.digiyac.core.identity.UserSummary;
 import com.digiyac.core.identity.security.JwtTokenService;
+import com.digiyac.core.identity.security.TokenRevocationPort;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -30,6 +31,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -44,6 +46,8 @@ class WebSocketConfigTest {
     private UUID unauthorizedOrderId;
     private UUID campusId;
     private AtomicBoolean suspended;
+    private AtomicBoolean tokenRevoked;
+    private AtomicLong activeTokenVersion;
     private AtomicInteger requireActiveUserCalls;
     private AtomicReference<Instant> currentInstant;
     private JwtTokenService jwtTokenService;
@@ -56,31 +60,10 @@ class WebSocketConfigTest {
         unauthorizedOrderId = UUID.randomUUID();
         campusId = UUID.randomUUID();
         suspended = new AtomicBoolean(false);
+        tokenRevoked = new AtomicBoolean(false);
+        activeTokenVersion = new AtomicLong(0L);
         requireActiveUserCalls = new AtomicInteger(0);
         currentInstant = new AtomicReference<>(Instant.parse("2026-12-26T12:00:00Z"));
-
-        jwtTokenService = new JwtTokenService(
-                "super-secret-test-signing-key-32-bytes-minimum", 3600L, new ObjectMapper());
-        IdentityFacade identityFacade = new IdentityFacade() {
-            @Override
-            public UserSummary requireActiveUser(UUID userId) {
-                requireActiveUserCalls.incrementAndGet();
-                if (suspended.get()) {
-                    throw DomainException.forbidden("User account is suspended");
-                }
-                return new UserSummary(
-                        userId, campusId, "Runner One", "+233240000001",
-                        "runner@example.com", UserRole.RUNNER, AccountTier.STANDARD, false);
-            }
-
-            @Override
-            public RunnerEligibility verifyEligibleRunner(UUID runnerId, UUID universityId) {
-                throw new UnsupportedOperationException();
-            }
-        };
-
-        OrderChatSubscriptionAuthorizer chatAuthorizer = (userId, role, orderId) ->
-                userId.equals(activeUserId) && orderId.equals(authorizedOrderId);
 
         Clock mutableClock = new Clock() {
             @Override
@@ -99,8 +82,51 @@ class WebSocketConfigTest {
             }
         };
 
+        jwtTokenService = new JwtTokenService(
+                "super-secret-test-signing-key-32-bytes-minimum", 900L, new ObjectMapper(), mutableClock);
+        IdentityFacade identityFacade = new IdentityFacade() {
+            @Override
+            public UserSummary requireActiveUser(UUID userId) {
+                requireActiveUserCalls.incrementAndGet();
+                if (suspended.get()) {
+                    throw DomainException.forbidden("User account is suspended");
+                }
+                return new UserSummary(
+                        userId, campusId, "Runner One", "+233240000001",
+                        "runner@example.com", UserRole.RUNNER, AccountTier.STANDARD, false);
+            }
+
+            @Override
+            public UserSummary requireActiveUserForSession(UUID userId, long tokenVersion) {
+                if (tokenVersion != activeTokenVersion.get()) {
+                    throw DomainException.unauthorized("Session has been revoked");
+                }
+                return requireActiveUser(userId);
+            }
+
+            @Override
+            public RunnerEligibility verifyEligibleRunner(UUID runnerId, UUID universityId) {
+                throw new UnsupportedOperationException();
+            }
+        };
+
+        OrderChatSubscriptionAuthorizer chatAuthorizer = (userId, role, orderId) ->
+                userId.equals(activeUserId) && orderId.equals(authorizedOrderId);
+
+        TokenRevocationPort revocationPort = new TokenRevocationPort() {
+            @Override
+            public void revokeAccessToken(String jti, Instant expiresAt) {
+                tokenRevoked.set(true);
+            }
+
+            @Override
+            public boolean isJtiRevoked(String jti) {
+                return tokenRevoked.get();
+            }
+        };
+
         WebSocketConfig config = new WebSocketConfig(
-                jwtTokenService, identityFacade, List.of("http://localhost:3000"), chatAuthorizer, mutableClock);
+                jwtTokenService, identityFacade, List.of("http://localhost:3000"), chatAuthorizer, revocationPort, mutableClock);
         interceptor = config.createInboundChannelInterceptor();
     }
 
@@ -165,6 +191,35 @@ class WebSocketConfigTest {
         interceptor.preSend(frame, NO_OP_CHANNEL);
         assertThat(accessor.getUser()).isNotNull();
         assertThat(accessor.getUser().getName()).isEqualTo(activeUserId.toString());
+
+        // Revoking the session jti immediately cuts off subsequent SEND frames on the open session
+        tokenRevoked.set(true);
+        Message<?> sendAfterLogout = buildFrame(
+                StompCommand.SEND, "/app/orders/" + authorizedOrderId + "/chat", accessor.getUser());
+        assertThatThrownBy(() -> interceptor.preSend(sendAfterLogout, NO_OP_CHANNEL))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.UNAUTHORIZED))
+                .hasMessageContaining("revoked");
+
+        // Even if Redis evicts the jti after token TTL expires (15m+), the socket stays dead (no zombie revival)
+        tokenRevoked.set(false);
+        currentInstant.set(currentInstant.get().plusSeconds(901));
+        Message<?> sendAfterExpiry = buildFrame(
+                StompCommand.SEND, "/app/orders/" + authorizedOrderId + "/chat", accessor.getUser());
+        assertThatThrownBy(() -> interceptor.preSend(sendAfterExpiry, NO_OP_CHANNEL))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.UNAUTHORIZED))
+                .hasMessageContaining("expired");
+
+        // Rewind clock inside TTL and bump tokenVersion (logout-all / password reset) -> rejected with 401
+        currentInstant.set(currentInstant.get().minusSeconds(600));
+        activeTokenVersion.set(1L);
+        Message<?> sendAfterVersionBump = buildFrame(
+                StompCommand.SEND, "/app/orders/" + authorizedOrderId + "/chat", accessor.getUser());
+        assertThatThrownBy(() -> interceptor.preSend(sendAfterVersionBump, NO_OP_CHANNEL))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.UNAUTHORIZED))
+                .hasMessageContaining("revoked");
     }
 
     @Test

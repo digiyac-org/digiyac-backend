@@ -50,6 +50,9 @@ public class UserEntity {
     @Column(name = "is_suspended", nullable = false)
     private boolean suspended;
 
+    @Column(name = "token_version", nullable = false)
+    private long tokenVersion = 0L;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt = Instant.now();
 
@@ -90,6 +93,15 @@ public class UserEntity {
         }
     }
 
+    public void changePassword(String newPasswordHash) {
+        this.passwordHash = newPasswordHash;
+        this.tokenVersion++;
+    }
+
+    public void incrementTokenVersion() {
+        this.tokenVersion++;
+    }
+
     public UUID getId() { return id; }
     public void setIdForTest(UUID id) { this.id = id; }
     public UUID getUniversityId() { return universityId; }
@@ -101,6 +113,7 @@ public class UserEntity {
     public AccountTier getAccountTier() { return accountTier; }
     public boolean isSuspended() { return suspended; }
     public void setSuspendedForTest(boolean suspended) { this.suspended = suspended; }
+    public long getTokenVersion() { return tokenVersion; }
     public Instant getCreatedAt() { return createdAt; }
 
     public UserSummary toSummary() {

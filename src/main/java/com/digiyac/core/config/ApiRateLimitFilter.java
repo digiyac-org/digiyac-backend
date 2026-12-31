@@ -30,6 +30,10 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
     private static final int MAX_TRACKED_KEYS = 10_000;
 
     private static final int AUTH_LIMIT = 20;
+    private static final int AUTH_REFRESH_IP_LIMIT = 120;
+    private static final int AUTH_LOGOUT_IP_LIMIT = 60;
+    private static final int PASSWORD_RESET_REQUEST_IP_LIMIT = 20;
+    private static final int PASSWORD_RESET_CONFIRM_IP_LIMIT = 20;
     private static final int TRACK_LIMIT = 30;
     private static final int WEBHOOK_LIMIT = 120;
     private static final int PAYMENTS_LIMIT = 15;
@@ -132,6 +136,19 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
     }
 
     private static RateRule resolveRule(String method, String path) {
+        if (HttpMethod.POST.matches(method) && "/api/v1/auth/refresh".equals(path)) {
+            return new RateRule("auth-refresh-ip", AUTH_REFRESH_IP_LIMIT);
+        }
+        if (HttpMethod.POST.matches(method)
+                && ("/api/v1/auth/logout".equals(path) || "/api/v1/auth/logout-all".equals(path))) {
+            return new RateRule("auth-logout-ip", AUTH_LOGOUT_IP_LIMIT);
+        }
+        if (HttpMethod.POST.matches(method) && "/api/v1/auth/password-reset/request".equals(path)) {
+            return new RateRule("auth-password-reset-request", PASSWORD_RESET_REQUEST_IP_LIMIT);
+        }
+        if (HttpMethod.POST.matches(method) && "/api/v1/auth/password-reset/confirm".equals(path)) {
+            return new RateRule("auth-password-reset-confirm", PASSWORD_RESET_CONFIRM_IP_LIMIT);
+        }
         if (HttpMethod.POST.matches(method) && path.startsWith("/api/v1/auth/")) {
             return new RateRule("auth", AUTH_LIMIT);
         }
