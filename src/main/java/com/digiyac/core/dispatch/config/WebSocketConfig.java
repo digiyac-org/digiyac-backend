@@ -1,10 +1,11 @@
 package com.digiyac.core.dispatch.config;
 
 import com.digiyac.core.common.DomainException;
-import com.digiyac.core.identity.AuthenticatedUser;
 import com.digiyac.core.identity.IdentityFacade;
 import com.digiyac.core.identity.UserSummary;
+import com.digiyac.core.identity.security.JwtClaims;
 import com.digiyac.core.identity.security.JwtTokenService;
+import com.digiyac.core.identity.security.TokenRevocationPort;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -25,7 +26,9 @@ import org.springframework.web.socket.config.annotation.EnableWebSocketMessageBr
 import org.springframework.web.socket.config.annotation.StompEndpointRegistry;
 import org.springframework.web.socket.config.annotation.WebSocketMessageBrokerConfigurer;
 
+import java.security.Principal;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.List;
@@ -53,6 +56,7 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
     private final IdentityFacade identityFacade;
     private final List<String> allowedOrigins;
     private final Supplier<OrderChatSubscriptionAuthorizer> orderChatAuthorizerSupplier;
+    private final Supplier<TokenRevocationPort> tokenRevocationPortSupplier;
     private final Clock clock;
     private final ConcurrentHashMap<UUID, Deque<Long>> stompSendBuckets = new ConcurrentHashMap<>();
 
@@ -61,7 +65,7 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
             IdentityFacade identityFacade,
             List<String> allowedOrigins
     ) {
-        this(jwtTokenService, identityFacade, allowedOrigins, (OrderChatSubscriptionAuthorizer) null, Clock.systemUTC());
+        this(jwtTokenService, identityFacade, allowedOrigins, (OrderChatSubscriptionAuthorizer) null, null, Clock.systemUTC());
     }
 
     public WebSocketConfig(
@@ -70,7 +74,7 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
             List<String> allowedOrigins,
             OrderChatSubscriptionAuthorizer orderChatAuthorizer
     ) {
-        this(jwtTokenService, identityFacade, allowedOrigins, orderChatAuthorizer, Clock.systemUTC());
+        this(jwtTokenService, identityFacade, allowedOrigins, orderChatAuthorizer, null, Clock.systemUTC());
     }
 
     public WebSocketConfig(
@@ -80,10 +84,22 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
             OrderChatSubscriptionAuthorizer orderChatAuthorizer,
             Clock clock
     ) {
+        this(jwtTokenService, identityFacade, allowedOrigins, orderChatAuthorizer, null, clock);
+    }
+
+    public WebSocketConfig(
+            JwtTokenService jwtTokenService,
+            IdentityFacade identityFacade,
+            List<String> allowedOrigins,
+            OrderChatSubscriptionAuthorizer orderChatAuthorizer,
+            TokenRevocationPort tokenRevocationPort,
+            Clock clock
+    ) {
         this.jwtTokenService = jwtTokenService;
         this.identityFacade = identityFacade;
         this.allowedOrigins = allowedOrigins;
         this.orderChatAuthorizerSupplier = () -> orderChatAuthorizer;
+        this.tokenRevocationPortSupplier = () -> tokenRevocationPort;
         this.clock = clock;
     }
 
@@ -93,13 +109,16 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
             IdentityFacade identityFacade,
             @Value("${digiyac.cors.allowed-origins:http://localhost:3000,http://127.0.0.1:3000,http://localhost:3001,http://127.0.0.1:3001,http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174}")
             List<String> allowedOrigins,
-            ObjectProvider<OrderChatSubscriptionAuthorizer> orderChatAuthorizerProvider
+            ObjectProvider<OrderChatSubscriptionAuthorizer> orderChatAuthorizerProvider,
+            ObjectProvider<TokenRevocationPort> tokenRevocationPortProvider
     ) {
         this.jwtTokenService = jwtTokenService;
         this.identityFacade = identityFacade;
         this.allowedOrigins = allowedOrigins;
         this.orderChatAuthorizerSupplier = () ->
                 orderChatAuthorizerProvider != null ? orderChatAuthorizerProvider.getIfAvailable() : null;
+        this.tokenRevocationPortSupplier = () ->
+                tokenRevocationPortProvider != null ? tokenRevocationPortProvider.getIfAvailable() : null;
         this.clock = Clock.systemUTC();
     }
 
@@ -135,20 +154,24 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
                         throw DomainException.unauthorized("Missing Bearer token on WebSocket CONNECT");
                     }
                     String token = authHeader.substring(BEARER_PREFIX.length()).trim();
-                    AuthenticatedUser tokenUser = jwtTokenService.parseAndVerify(token);
-                    UserSummary activeUser = requireActiveUser(tokenUser.userId());
+                    JwtClaims claims = jwtTokenService.parseAndVerifyClaims(token);
+                    ensureTokenNotRevoked(claims.jti());
+                    UserSummary activeUser = requireActiveUserForSession(
+                            claims.user().userId(), claims.tokenVersion());
                     var principal = new UsernamePasswordAuthenticationToken(
                             activeUser.id().toString(),
                             null,
                             List.of(new SimpleGrantedAuthority("ROLE_" + activeUser.role().name()))
                     );
+                    principal.setDetails(new WsSessionAuthDetails(
+                            claims.jti(), claims.tokenVersion(), claims.expiresAt()));
                     accessor.setUser(principal);
                 } else if (StompCommand.SUBSCRIBE.equals(command)) {
                     if (accessor.getUser() == null) {
                         throw DomainException.unauthorized("Authentication required for WebSocket SUBSCRIBE");
                     }
                     UUID userId = parsePrincipalUserId(accessor.getUser().getName());
-                    UserSummary activeUser = requireActiveUser(userId);
+                    UserSummary activeUser = verifyActivePrincipalSession(accessor.getUser(), userId);
                     String destination = accessor.getDestination();
                     if (!isAllowedSubscription(destination, activeUser)) {
                         throw DomainException.forbidden("Subscription to this destination is not permitted");
@@ -159,7 +182,7 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
                     }
                     UUID userId = parsePrincipalUserId(accessor.getUser().getName());
                     enforceStompSendRateLimit(userId);
-                    requireActiveUser(userId);
+                    verifyActivePrincipalSession(accessor.getUser(), userId);
                     String destination = accessor.getDestination();
                     if (destination == null || !destination.startsWith("/app/")) {
                         throw DomainException.forbidden("Direct broker SEND is not allowed");
@@ -244,8 +267,35 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
         return false;
     }
 
+    private UserSummary verifyActivePrincipalSession(Principal principal, UUID userId) {
+        if (principal instanceof UsernamePasswordAuthenticationToken auth
+                && auth.getDetails() instanceof WsSessionAuthDetails details) {
+            if (details.expiresAt() == null || !details.expiresAt().isAfter(clock.instant())) {
+                throw DomainException.unauthorized("WebSocket session expired");
+            }
+            ensureTokenNotRevoked(details.jti());
+            return requireActiveUserForSession(userId, details.tokenVersion());
+        }
+        return requireActiveUser(userId);
+    }
+
+    private void ensureTokenNotRevoked(String jti) {
+        TokenRevocationPort revocationPort = tokenRevocationPortSupplier.get();
+        if (revocationPort != null && revocationPort.isJtiRevoked(jti)) {
+            throw DomainException.unauthorized("Session has been revoked");
+        }
+    }
+
     private UserSummary requireActiveUser(UUID userId) {
         UserSummary activeUser = identityFacade.requireActiveUser(userId);
+        if (activeUser == null || activeUser.suspended()) {
+            throw DomainException.forbidden("User account is suspended");
+        }
+        return activeUser;
+    }
+
+    private UserSummary requireActiveUserForSession(UUID userId, long tokenVersion) {
+        UserSummary activeUser = identityFacade.requireActiveUserForSession(userId, tokenVersion);
         if (activeUser == null || activeUser.suspended()) {
             throw DomainException.forbidden("User account is suspended");
         }
@@ -258,5 +308,8 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
         } catch (RuntimeException ex) {
             throw DomainException.unauthorized("Invalid WebSocket principal");
         }
+    }
+
+    private record WsSessionAuthDetails(String jti, long tokenVersion, Instant expiresAt) {
     }
 }

@@ -24,6 +24,7 @@ import com.digiyac.core.identity.repository.UserRepository;
 import com.digiyac.core.identity.security.JwtTokenService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.http.HttpStatus;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -49,6 +50,7 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
     private final PasswordEncoder passwordEncoder;
     private final JwtTokenService jwtTokenService;
     private final ApplicationEventPublisher eventPublisher;
+    private final RefreshTokenRotationTx refreshTokenRotationTx;
 
     public IdentityService(
             UserRepository userRepository,
@@ -56,7 +58,17 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
             PasswordEncoder passwordEncoder,
             JwtTokenService jwtTokenService
     ) {
-        this(userRepository, runnerProfileRepository, passwordEncoder, jwtTokenService, null);
+        this(userRepository, runnerProfileRepository, passwordEncoder, jwtTokenService, null, null);
+    }
+
+    public IdentityService(
+            UserRepository userRepository,
+            RunnerProfileRepository runnerProfileRepository,
+            PasswordEncoder passwordEncoder,
+            JwtTokenService jwtTokenService,
+            ApplicationEventPublisher eventPublisher
+    ) {
+        this(userRepository, runnerProfileRepository, passwordEncoder, jwtTokenService, eventPublisher, null);
     }
 
     @Autowired
@@ -65,19 +77,25 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
             RunnerProfileRepository runnerProfileRepository,
             PasswordEncoder passwordEncoder,
             JwtTokenService jwtTokenService,
-            ApplicationEventPublisher eventPublisher
+            ApplicationEventPublisher eventPublisher,
+            @Autowired(required = false) RefreshTokenRotationTx refreshTokenRotationTx
     ) {
         this.userRepository = userRepository;
         this.runnerProfileRepository = runnerProfileRepository;
         this.passwordEncoder = passwordEncoder;
         this.jwtTokenService = jwtTokenService;
         this.eventPublisher = eventPublisher;
+        this.refreshTokenRotationTx = refreshTokenRotationTx;
     }
 
     @Transactional
     public AuthTokenResponse registerCustomer(RegisterUserRequest request) {
         String phone = normalizePhone(request.phone());
         String email = normalizeEmail(request.email());
+        if (request.password().indexOf('\0') >= 0
+                || request.password().getBytes(StandardCharsets.UTF_8).length > 72) {
+            throw new DomainException(HttpStatus.BAD_REQUEST, "Password contains unsupported characters or exceeds byte limit");
+        }
         String passwordHash = passwordEncoder.encode(request.password());
 
         if (userRepository.findByPhone(phone).isPresent()) {
@@ -101,13 +119,22 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
         return buildAuthResponse(saved);
     }
 
+    @Transactional
     public AuthTokenResponse login(LoginRequest request) {
+        if (request.password() == null
+                || request.password().indexOf('\0') >= 0
+                || request.password().getBytes(StandardCharsets.UTF_8).length > 72) {
+            throw DomainException.unauthorized("Invalid credentials");
+        }
         String raw = request.identifier().trim();
-        Optional<UserEntity> userOpt = raw.contains("@")
-                ? userRepository.findByEmailIgnoreCase(normalizeEmail(raw))
-                : userRepository.findByPhone(normalizePhone(raw));
+        Optional<UUID> userIdOpt = raw.contains("@")
+                ? userRepository.findIdByEmailIgnoreCase(normalizeEmail(raw))
+                : userRepository.findIdByPhone(normalizePhone(raw));
 
-        UserEntity user = userOpt.orElseThrow(() -> DomainException.unauthorized("Invalid credentials"));
+        UUID userId = userIdOpt.orElseThrow(() -> DomainException.unauthorized("Invalid credentials"));
+        // Lock users row before hydrating entity & verifying password/minting refresh token (no stale L1 cache).
+        UserEntity user = userRepository.findByIdForUpdate(userId)
+                .orElseThrow(() -> DomainException.unauthorized("Invalid credentials"));
         if (user.isSuspended()) {
             throw DomainException.forbidden("Account is suspended");
         }
@@ -209,9 +236,9 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
         return RunnerKycResponse.from(profile);
     }
 
-    @Transactional(readOnly = true)
+    @Transactional
     public AuthTokenResponse refreshSession(UUID userId) {
-        UserEntity user = userRepository.findById(userId)
+        UserEntity user = userRepository.findByIdForUpdate(userId)
                 .orElseThrow(() -> DomainException.notFound("User not found"));
         if (user.isSuspended()) {
             throw DomainException.forbidden("User account is suspended");
@@ -225,6 +252,19 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
                 .orElseThrow(() -> DomainException.notFound("User not found"));
         if (user.isSuspended()) {
             throw DomainException.forbidden("User account is suspended");
+        }
+        return user.toSummary();
+    }
+
+    @Override
+    public UserSummary requireActiveUserForSession(UUID userId, long tokenVersion) {
+        UserEntity user = userRepository.findById(userId)
+                .orElseThrow(() -> DomainException.notFound("User not found"));
+        if (user.isSuspended()) {
+            throw DomainException.forbidden("User account is suspended");
+        }
+        if (user.getTokenVersion() != tokenVersion) {
+            throw DomainException.unauthorized("Session has been revoked");
         }
         return user.toSummary();
     }
@@ -345,7 +385,10 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
     }
 
     private AuthTokenResponse buildAuthResponse(UserEntity user) {
-        String token = jwtTokenService.issueToken(user.toAuthenticatedUser());
+        if (refreshTokenRotationTx != null) {
+            return refreshTokenRotationTx.issueSessionTokens(user);
+        }
+        String token = jwtTokenService.issueToken(user.toAuthenticatedUser(), user.getTokenVersion());
         return new AuthTokenResponse(token, jwtTokenService.getAccessTtlSeconds(), user.toSummary());
     }
 

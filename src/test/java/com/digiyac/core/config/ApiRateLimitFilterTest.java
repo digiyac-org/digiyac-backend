@@ -76,5 +76,37 @@ class ApiRateLimitFilterTest {
         MockHttpServletResponse blockedChatRes = new MockHttpServletResponse();
         filter.doFilter(blockedChat, blockedChatRes, new MockFilterChain());
         assertThat(blockedChatRes.getStatus()).isEqualTo(429);
+
+        // Password reset request (20/min) and confirm (20/min) use separate NAT-safe buckets
+        String resetReqPath = "/api/v1/auth/password-reset/request";
+        for (int i = 0; i < 20; i++) {
+            MockHttpServletRequest pwResetReq = new MockHttpServletRequest("POST", resetReqPath);
+            pwResetReq.setRemoteAddr("10.0.0.4");
+            MockHttpServletResponse pwResetRes = new MockHttpServletResponse();
+            filter.doFilter(pwResetReq, pwResetRes, new MockFilterChain());
+            assertThat(pwResetRes.getStatus()).isEqualTo(200);
+        }
+        MockHttpServletRequest blockedReset = new MockHttpServletRequest("POST", resetReqPath);
+        blockedReset.setRemoteAddr("10.0.0.4");
+        MockHttpServletResponse blockedResetRes = new MockHttpServletResponse();
+        filter.doFilter(blockedReset, blockedResetRes, new MockFilterChain());
+        assertThat(blockedResetRes.getStatus()).isEqualTo(429);
+        assertThat(blockedResetRes.getHeader("Retry-After")).isEqualTo("60");
+
+        // Confirm endpoint is NOT starved by request bucket
+        MockHttpServletRequest confirmReq = new MockHttpServletRequest("POST", "/api/v1/auth/password-reset/confirm");
+        confirmReq.setRemoteAddr("10.0.0.4");
+        MockHttpServletResponse confirmRes = new MockHttpServletResponse();
+        filter.doFilter(confirmReq, confirmRes, new MockFilterChain());
+        assertThat(confirmRes.getStatus()).isEqualTo(200);
+
+        // /api/v1/auth/refresh has dedicated 120 req/min NAT-safe bucket (independent of login 20/min)
+        for (int i = 0; i < 30; i++) {
+            MockHttpServletRequest refreshReq = new MockHttpServletRequest("POST", "/api/v1/auth/refresh");
+            refreshReq.setRemoteAddr("10.0.0.5");
+            MockHttpServletResponse refreshRes = new MockHttpServletResponse();
+            filter.doFilter(refreshReq, refreshRes, new MockFilterChain());
+            assertThat(refreshRes.getStatus()).isEqualTo(200);
+        }
     }
 }

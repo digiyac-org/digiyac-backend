@@ -25,6 +25,7 @@ import java.util.UUID;
 
 /**
  * Stateless RFC 7519 HS256 JWT token issuer and verifier using JDK HMAC-SHA256.
+ * Embeds {@code jti} (per-token revocation) and {@code ver} (per-user session version).
  */
 @Service
 public class JwtTokenService {
@@ -43,7 +44,7 @@ public class JwtTokenService {
     @Autowired
     public JwtTokenService(
             @Value("${digiyac.security.jwt.secret}") String secret,
-            @Value("${digiyac.security.jwt.access-ttl-seconds:3600}") long accessTtlSeconds,
+            @Value("${digiyac.security.jwt.access-ttl-seconds:900}") long accessTtlSeconds,
             ObjectMapper objectMapper,
             Environment environment
     ) {
@@ -66,7 +67,9 @@ public class JwtTokenService {
             Environment environment
     ) {
         if (environment != null) {
-            boolean isDevOrTest = Arrays.stream(environment.getActiveProfiles())
+            boolean isProd = Arrays.stream(environment.getActiveProfiles())
+                    .anyMatch(profile -> "prod".equalsIgnoreCase(profile) || "production".equalsIgnoreCase(profile));
+            boolean isDevOrTest = !isProd && Arrays.stream(environment.getActiveProfiles())
                     .anyMatch(profile -> "local".equalsIgnoreCase(profile) || "test".equalsIgnoreCase(profile));
             if (!isDevOrTest && (secret == null || secret.isBlank() || DEFAULT_DEV_SECRET.equals(secret.trim()))) {
                 throw new IllegalStateException(
@@ -87,14 +90,20 @@ public class JwtTokenService {
     }
 
     public String issueToken(AuthenticatedUser user) {
+        return issueToken(user, 0L);
+    }
+
+    public String issueToken(AuthenticatedUser user, long tokenVersion) {
         Instant now = clock.instant();
         long iat = now.getEpochSecond();
         long exp = iat + accessTtlSeconds;
 
         Map<String, Object> header = Map.of("alg", "HS256", "typ", "JWT");
         Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("jti", UUID.randomUUID().toString());
         payload.put("sub", user.userId().toString());
         payload.put("role", user.role().name());
+        payload.put("ver", Math.max(0L, tokenVersion));
         if (user.universityId() != null) {
             payload.put("uid", user.universityId().toString());
         }
@@ -113,6 +122,10 @@ public class JwtTokenService {
     }
 
     public AuthenticatedUser parseAndVerify(String token) {
+        return parseAndVerifyClaims(token).user();
+    }
+
+    public JwtClaims parseAndVerifyClaims(String token) {
         if (token == null || token.isBlank()) {
             throw DomainException.unauthorized("Missing bearer token");
         }
@@ -135,22 +148,51 @@ public class JwtTokenService {
             }
 
             Map<String, Object> claims = objectMapper.readValue(URL_DECODER.decode(parts[1]), MAP_TYPE);
-            long exp = ((Number) claims.get("exp")).longValue();
+            long exp = parseIntegralClaim(claims.get("exp"), "exp", false);
             if (clock.instant().getEpochSecond() >= exp) {
                 throw DomainException.unauthorized("JWT token expired");
             }
 
+            long iat = claims.containsKey("iat") && claims.get("iat") != null
+                    ? parseIntegralClaim(claims.get("iat"), "iat", true)
+                    : 0L;
             UUID userId = UUID.fromString(String.valueOf(claims.get("sub")));
             UserRole role = UserRole.valueOf(String.valueOf(claims.get("role")));
             Object rawUid = claims.get("uid");
             UUID universityId = rawUid != null ? UUID.fromString(String.valueOf(rawUid)) : null;
 
-            return new AuthenticatedUser(userId, role, universityId, "");
+            String jti = null;
+            if (claims.containsKey("jti") && claims.get("jti") != null) {
+                String rawJti = String.valueOf(claims.get("jti")).trim();
+                if (rawJti.isEmpty()) {
+                    throw DomainException.unauthorized("Invalid JWT jti claim");
+                }
+                jti = rawJti;
+            }
+
+            long tokenVersion = 0L;
+            if (claims.containsKey("ver") && claims.get("ver") != null) {
+                tokenVersion = parseIntegralClaim(claims.get("ver"), "ver", true);
+            }
+
+            AuthenticatedUser user = new AuthenticatedUser(userId, role, universityId, "");
+            return new JwtClaims(user, jti, tokenVersion, Instant.ofEpochSecond(iat), Instant.ofEpochSecond(exp));
         } catch (DomainException ex) {
             throw ex;
         } catch (Exception ex) {
             throw DomainException.unauthorized("Invalid JWT token");
         }
+    }
+
+    private static long parseIntegralClaim(Object raw, String name, boolean requireNonNegative) {
+        if (!(raw instanceof Integer || raw instanceof Long)) {
+            throw DomainException.unauthorized("Invalid JWT " + name + " claim");
+        }
+        long val = ((Number) raw).longValue();
+        if (requireNonNegative && val < 0L) {
+            throw DomainException.unauthorized("Invalid JWT " + name + " claim");
+        }
+        return val;
     }
 
     private byte[] sign(String signingInput) throws GeneralSecurityException {
