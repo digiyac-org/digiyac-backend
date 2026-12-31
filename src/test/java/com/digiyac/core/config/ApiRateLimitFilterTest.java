@@ -61,5 +61,20 @@ class ApiRateLimitFilterTest {
         MockHttpServletResponse bigRes = new MockHttpServletResponse();
         filter.doFilter(bigWebhook, bigRes, new MockFilterChain());
         assertThat(bigRes.getStatus()).isEqualTo(413);
+
+        // Order chat POST enforces NAT-safe 120 req/min IP burst ceiling (per-user 20/min is in OrderChatService)
+        String chatPath = "/api/v1/orders/11111111-1111-1111-1111-111111111111/chat";
+        for (int i = 0; i < 120; i++) {
+            MockHttpServletRequest chatReq = new MockHttpServletRequest("POST", chatPath);
+            chatReq.setRemoteAddr("10.0.0.3");
+            MockHttpServletResponse chatRes = new MockHttpServletResponse();
+            filter.doFilter(chatReq, chatRes, new MockFilterChain());
+            assertThat(chatRes.getStatus()).isEqualTo(200);
+        }
+        MockHttpServletRequest blockedChat = new MockHttpServletRequest("POST", chatPath);
+        blockedChat.setRemoteAddr("10.0.0.3");
+        MockHttpServletResponse blockedChatRes = new MockHttpServletResponse();
+        filter.doFilter(blockedChat, blockedChatRes, new MockFilterChain());
+        assertThat(blockedChatRes.getStatus()).isEqualTo(429);
     }
 }

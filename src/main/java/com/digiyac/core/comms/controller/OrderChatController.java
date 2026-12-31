@@ -12,10 +12,15 @@ import com.digiyac.core.identity.UserSummary;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.messaging.converter.MessageConversionException;
 import org.springframework.messaging.handler.annotation.DestinationVariable;
+import org.springframework.messaging.handler.annotation.MessageExceptionHandler;
 import org.springframework.messaging.handler.annotation.MessageMapping;
 import org.springframework.messaging.handler.annotation.Payload;
+import org.springframework.messaging.handler.annotation.support.MethodArgumentNotValidException;
+import org.springframework.messaging.simp.annotation.SendToUser;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.validation.FieldError;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -68,11 +73,14 @@ public class OrderChatController {
     @MessageMapping("/orders/{orderId}/chat")
     public void sendStompMessage(
             @DestinationVariable UUID orderId,
-            @Payload SendOrderChatMessageRequest request,
+            @Valid @Payload(required = false) SendOrderChatMessageRequest request,
             Principal principal
     ) {
         if (principal == null || principal.getName() == null) {
             throw DomainException.unauthorized("Authentication required");
+        }
+        if (request == null) {
+            throw new DomainException(HttpStatus.BAD_REQUEST, "Message body cannot be blank");
         }
         UUID userId;
         try {
@@ -81,12 +89,28 @@ public class OrderChatController {
             throw DomainException.unauthorized("Invalid WebSocket principal");
         }
         UserSummary activeUser = identityFacade.requireActiveUser(userId);
-        AuthenticatedUser actor = new AuthenticatedUser(
-                activeUser.id(),
-                activeUser.role(),
-                activeUser.universityId(),
-                activeUser.phone()
-        );
-        orderChatService.sendMessage(orderId, actor, request);
+        orderChatService.sendMessageFromActiveUser(orderId, activeUser, request);
+    }
+
+    @MessageExceptionHandler(DomainException.class)
+    @SendToUser(destinations = "/queue/errors", broadcast = false)
+    public ApiResponse<Void> handleDomainException(DomainException ex) {
+        return ApiResponse.error(ex.getMessage());
+    }
+
+    @MessageExceptionHandler(MethodArgumentNotValidException.class)
+    @SendToUser(destinations = "/queue/errors", broadcast = false)
+    public ApiResponse<Void> handleValidationException(MethodArgumentNotValidException ex) {
+        FieldError fieldError = ex.getBindingResult() != null ? ex.getBindingResult().getFieldError() : null;
+        String message = fieldError != null && fieldError.getDefaultMessage() != null
+                ? fieldError.getDefaultMessage()
+                : "Invalid chat message payload";
+        return ApiResponse.error(message);
+    }
+
+    @MessageExceptionHandler({MessageConversionException.class, IllegalArgumentException.class})
+    @SendToUser(destinations = "/queue/errors", broadcast = false)
+    public ApiResponse<Void> handlePayloadException(Exception ex) {
+        return ApiResponse.error("Invalid chat message payload");
     }
 }

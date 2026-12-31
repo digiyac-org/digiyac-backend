@@ -5,10 +5,12 @@ import com.digiyac.core.identity.AuthenticatedUser;
 import com.digiyac.core.identity.IdentityFacade;
 import com.digiyac.core.identity.UserSummary;
 import com.digiyac.core.identity.security.JwtTokenService;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.messaging.Message;
 import org.springframework.messaging.MessageChannel;
 import org.springframework.messaging.simp.config.ChannelRegistration;
@@ -23,8 +25,14 @@ import org.springframework.web.socket.config.annotation.EnableWebSocketMessageBr
 import org.springframework.web.socket.config.annotation.StompEndpointRegistry;
 import org.springframework.web.socket.config.annotation.WebSocketMessageBrokerConfigurer;
 
+import java.time.Clock;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 @Configuration
 @EnableWebSocketMessageBroker
@@ -33,20 +41,50 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
     private static final String BEARER_PREFIX = "Bearer ";
     private static final String ALLOWED_OFFERS_DESTINATION = "/user/queue/offers";
     private static final String ALLOWED_CHAT_QUEUE_DESTINATION = "/user/queue/chat";
+    private static final String ALLOWED_ERRORS_QUEUE_DESTINATION = "/user/queue/errors";
     private static final String TOPIC_ORDER_CHAT_PREFIX = "/topic/orders/";
     private static final String TOPIC_ORDER_CHAT_SUFFIX = "/chat";
+
+    static final int STOMP_SEND_LIMIT_PER_MINUTE = 30;
+    private static final long RATE_LIMIT_WINDOW_MILLIS = 60_000L;
+    private static final int MAX_TRACKED_PRINCIPALS = 10_000;
 
     private final JwtTokenService jwtTokenService;
     private final IdentityFacade identityFacade;
     private final List<String> allowedOrigins;
-    private final OrderChatSubscriptionAuthorizer orderChatAuthorizer;
+    private final Supplier<OrderChatSubscriptionAuthorizer> orderChatAuthorizerSupplier;
+    private final Clock clock;
+    private final ConcurrentHashMap<UUID, Deque<Long>> stompSendBuckets = new ConcurrentHashMap<>();
 
     public WebSocketConfig(
             JwtTokenService jwtTokenService,
             IdentityFacade identityFacade,
             List<String> allowedOrigins
     ) {
-        this(jwtTokenService, identityFacade, allowedOrigins, null);
+        this(jwtTokenService, identityFacade, allowedOrigins, (OrderChatSubscriptionAuthorizer) null, Clock.systemUTC());
+    }
+
+    public WebSocketConfig(
+            JwtTokenService jwtTokenService,
+            IdentityFacade identityFacade,
+            List<String> allowedOrigins,
+            OrderChatSubscriptionAuthorizer orderChatAuthorizer
+    ) {
+        this(jwtTokenService, identityFacade, allowedOrigins, orderChatAuthorizer, Clock.systemUTC());
+    }
+
+    public WebSocketConfig(
+            JwtTokenService jwtTokenService,
+            IdentityFacade identityFacade,
+            List<String> allowedOrigins,
+            OrderChatSubscriptionAuthorizer orderChatAuthorizer,
+            Clock clock
+    ) {
+        this.jwtTokenService = jwtTokenService;
+        this.identityFacade = identityFacade;
+        this.allowedOrigins = allowedOrigins;
+        this.orderChatAuthorizerSupplier = () -> orderChatAuthorizer;
+        this.clock = clock;
     }
 
     @Autowired
@@ -55,12 +93,14 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
             IdentityFacade identityFacade,
             @Value("${digiyac.cors.allowed-origins:http://localhost:3000,http://127.0.0.1:3000,http://localhost:3001,http://127.0.0.1:3001,http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174}")
             List<String> allowedOrigins,
-            @Autowired(required = false) OrderChatSubscriptionAuthorizer orderChatAuthorizer
+            ObjectProvider<OrderChatSubscriptionAuthorizer> orderChatAuthorizerProvider
     ) {
         this.jwtTokenService = jwtTokenService;
         this.identityFacade = identityFacade;
         this.allowedOrigins = allowedOrigins;
-        this.orderChatAuthorizer = orderChatAuthorizer;
+        this.orderChatAuthorizerSupplier = () ->
+                orderChatAuthorizerProvider != null ? orderChatAuthorizerProvider.getIfAvailable() : null;
+        this.clock = Clock.systemUTC();
     }
 
     @Override
@@ -89,7 +129,7 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
                     return message;
                 }
                 StompCommand command = accessor.getCommand();
-                if (StompCommand.CONNECT.equals(command)) {
+                if (StompCommand.CONNECT.equals(command) || StompCommand.STOMP.equals(command)) {
                     String authHeader = accessor.getFirstNativeHeader(HttpHeaders.AUTHORIZATION);
                     if (authHeader == null || !authHeader.startsWith(BEARER_PREFIX)) {
                         throw DomainException.unauthorized("Missing Bearer token on WebSocket CONNECT");
@@ -117,6 +157,9 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
                     if (accessor.getUser() == null) {
                         throw DomainException.unauthorized("Authentication required for WebSocket SEND");
                     }
+                    UUID userId = parsePrincipalUserId(accessor.getUser().getName());
+                    enforceStompSendRateLimit(userId);
+                    requireActiveUser(userId);
                     String destination = accessor.getDestination();
                     if (destination == null || !destination.startsWith("/app/")) {
                         throw DomainException.forbidden("Direct broker SEND is not allowed");
@@ -127,8 +170,56 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
         };
     }
 
+    private void enforceStompSendRateLimit(UUID userId) {
+        long now = clock.millis();
+        long cutoff = now - RATE_LIMIT_WINDOW_MILLIS;
+
+        if (stompSendBuckets.size() >= MAX_TRACKED_PRINCIPALS && !stompSendBuckets.containsKey(userId)) {
+            evictStaleBuckets(cutoff);
+            if (stompSendBuckets.size() >= MAX_TRACKED_PRINCIPALS) {
+                throw new DomainException(
+                        HttpStatus.TOO_MANY_REQUESTS,
+                        "Too many WebSocket messages; please slow down"
+                );
+            }
+        }
+
+        AtomicBoolean allowed = new AtomicBoolean(false);
+        stompSendBuckets.compute(userId, (key, existing) -> {
+            Deque<Long> timestamps = existing != null ? existing : new ArrayDeque<>();
+            while (!timestamps.isEmpty() && timestamps.peekFirst() <= cutoff) {
+                timestamps.pollFirst();
+            }
+            if (timestamps.size() < STOMP_SEND_LIMIT_PER_MINUTE) {
+                timestamps.addLast(now);
+                allowed.set(true);
+            }
+            return timestamps.isEmpty() ? null : timestamps;
+        });
+
+        if (!allowed.get()) {
+            throw new DomainException(
+                    HttpStatus.TOO_MANY_REQUESTS,
+                    "Too many WebSocket messages; please slow down"
+            );
+        }
+    }
+
+    private void evictStaleBuckets(long cutoff) {
+        for (UUID key : stompSendBuckets.keySet()) {
+            stompSendBuckets.computeIfPresent(key, (k, deque) -> {
+                while (!deque.isEmpty() && deque.peekFirst() <= cutoff) {
+                    deque.pollFirst();
+                }
+                return deque.isEmpty() ? null : deque;
+            });
+        }
+    }
+
     private boolean isAllowedSubscription(String destination, UserSummary activeUser) {
-        if (ALLOWED_OFFERS_DESTINATION.equals(destination) || ALLOWED_CHAT_QUEUE_DESTINATION.equals(destination)) {
+        if (ALLOWED_OFFERS_DESTINATION.equals(destination)
+                || ALLOWED_CHAT_QUEUE_DESTINATION.equals(destination)
+                || ALLOWED_ERRORS_QUEUE_DESTINATION.equals(destination)) {
             return true;
         }
         if (destination != null
@@ -140,8 +231,12 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
             );
             try {
                 UUID orderId = UUID.fromString(rawId);
-                return orderChatAuthorizer != null
-                        && orderChatAuthorizer.canAccessOrderChat(activeUser.id(), activeUser.role(), orderId);
+                if (!orderId.toString().equals(rawId)) {
+                    return false;
+                }
+                OrderChatSubscriptionAuthorizer authorizer = orderChatAuthorizerSupplier.get();
+                return authorizer != null
+                        && authorizer.canAccessOrderChat(activeUser.id(), activeUser.role(), orderId);
             } catch (IllegalArgumentException ex) {
                 return false;
             }

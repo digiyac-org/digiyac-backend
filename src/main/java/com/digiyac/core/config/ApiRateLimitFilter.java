@@ -18,6 +18,7 @@ import java.util.Deque;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 
 /**
  * Bounded in-memory sliding-window rate limiter and webhook body-size guard.
@@ -32,6 +33,9 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
     private static final int TRACK_LIMIT = 30;
     private static final int WEBHOOK_LIMIT = 120;
     private static final int PAYMENTS_LIMIT = 15;
+    // NAT-safe IP burst ceiling; per-user 20 msg/min limit is enforced in OrderChatService.
+    private static final int ORDER_CHAT_IP_BURST_LIMIT = 120;
+    private static final Pattern ORDER_CHAT_PATH = Pattern.compile("^/api/v1/orders/[^/]+/chat$");
 
     private final ObjectMapper objectMapper;
     private final boolean enabled;
@@ -139,6 +143,9 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
         }
         if (HttpMethod.POST.matches(method) && path.startsWith("/api/v1/payments/")) {
             return new RateRule("payments", PAYMENTS_LIMIT);
+        }
+        if (HttpMethod.POST.matches(method) && ORDER_CHAT_PATH.matcher(path).matches()) {
+            return new RateRule("order-chat-ip", ORDER_CHAT_IP_BURST_LIMIT);
         }
         return null;
     }

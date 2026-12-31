@@ -2,6 +2,7 @@ package com.digiyac.core.dispatch.config;
 
 import com.digiyac.core.common.DomainException;
 import com.digiyac.core.identity.AccountTier;
+import com.digiyac.core.identity.AuthenticatedUser;
 import com.digiyac.core.identity.IdentityFacade;
 import com.digiyac.core.identity.RunnerEligibility;
 import com.digiyac.core.identity.UserRole;
@@ -10,6 +11,7 @@ import com.digiyac.core.identity.security.JwtTokenService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.messaging.Message;
 import org.springframework.messaging.MessageChannel;
@@ -20,9 +22,15 @@ import org.springframework.messaging.support.MessageBuilder;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 
 import java.security.Principal;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -36,6 +44,9 @@ class WebSocketConfigTest {
     private UUID unauthorizedOrderId;
     private UUID campusId;
     private AtomicBoolean suspended;
+    private AtomicInteger requireActiveUserCalls;
+    private AtomicReference<Instant> currentInstant;
+    private JwtTokenService jwtTokenService;
     private ChannelInterceptor interceptor;
 
     @BeforeEach
@@ -45,12 +56,15 @@ class WebSocketConfigTest {
         unauthorizedOrderId = UUID.randomUUID();
         campusId = UUID.randomUUID();
         suspended = new AtomicBoolean(false);
+        requireActiveUserCalls = new AtomicInteger(0);
+        currentInstant = new AtomicReference<>(Instant.parse("2026-12-26T12:00:00Z"));
 
-        JwtTokenService jwtTokenService = new JwtTokenService(
+        jwtTokenService = new JwtTokenService(
                 "super-secret-test-signing-key-32-bytes-minimum", 3600L, new ObjectMapper());
         IdentityFacade identityFacade = new IdentityFacade() {
             @Override
             public UserSummary requireActiveUser(UUID userId) {
+                requireActiveUserCalls.incrementAndGet();
                 if (suspended.get()) {
                     throw DomainException.forbidden("User account is suspended");
                 }
@@ -68,8 +82,25 @@ class WebSocketConfigTest {
         OrderChatSubscriptionAuthorizer chatAuthorizer = (userId, role, orderId) ->
                 userId.equals(activeUserId) && orderId.equals(authorizedOrderId);
 
+        Clock mutableClock = new Clock() {
+            @Override
+            public ZoneOffset getZone() {
+                return ZoneOffset.UTC;
+            }
+
+            @Override
+            public Clock withZone(ZoneId zone) {
+                return this;
+            }
+
+            @Override
+            public Instant instant() {
+                return currentInstant.get();
+            }
+        };
+
         WebSocketConfig config = new WebSocketConfig(
-                jwtTokenService, identityFacade, List.of("http://localhost:3000"), chatAuthorizer);
+                jwtTokenService, identityFacade, List.of("http://localhost:3000"), chatAuthorizer, mutableClock);
         interceptor = config.createInboundChannelInterceptor();
     }
 
@@ -91,6 +122,49 @@ class WebSocketConfigTest {
 
         Message<?> appMsg = buildFrame(StompCommand.SEND, "/app/offers/ack", principal);
         assertThat(interceptor.preSend(appMsg, NO_OP_CHANNEL)).isSameAs(appMsg);
+
+        suspended.set(true);
+        Message<?> suspendedSend = buildFrame(StompCommand.SEND, "/app/orders/" + authorizedOrderId + "/chat", principal);
+        assertThatThrownBy(() -> interceptor.preSend(suspendedSend, NO_OP_CHANNEL))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.FORBIDDEN))
+                .hasMessageContaining("suspended");
+    }
+
+    @Test
+    void enforcesStompSendRateLimitBeforeDbLookupAndResetsAfterWindow() {
+        Principal principal = new UsernamePasswordAuthenticationToken(activeUserId.toString(), null, List.of());
+
+        for (int i = 0; i < WebSocketConfig.STOMP_SEND_LIMIT_PER_MINUTE; i++) {
+            Message<?> msg = buildFrame(StompCommand.SEND, "/app/orders/" + authorizedOrderId + "/chat", principal);
+            assertThat(interceptor.preSend(msg, NO_OP_CHANNEL)).isSameAs(msg);
+        }
+        int callsBeforeThrottle = requireActiveUserCalls.get();
+
+        Message<?> throttled = buildFrame(StompCommand.SEND, "/app/orders/" + authorizedOrderId + "/chat", principal);
+        assertThatThrownBy(() -> interceptor.preSend(throttled, NO_OP_CHANNEL))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS));
+        // Rate limit ran before requireActiveUser, preventing DB amplification
+        assertThat(requireActiveUserCalls.get()).isEqualTo(callsBeforeThrottle);
+
+        currentInstant.set(currentInstant.get().plusSeconds(61));
+        Message<?> afterCooldown = buildFrame(StompCommand.SEND, "/app/orders/" + authorizedOrderId + "/chat", principal);
+        assertThat(interceptor.preSend(afterCooldown, NO_OP_CHANNEL)).isSameAs(afterCooldown);
+    }
+
+    @Test
+    void authenticatesStomp12StompConnectFrame() {
+        String jwt = jwtTokenService.issueToken(
+                new AuthenticatedUser(activeUserId, UserRole.RUNNER, campusId, "+233240000001"));
+        StompHeaderAccessor accessor = StompHeaderAccessor.create(StompCommand.STOMP);
+        accessor.setNativeHeader(HttpHeaders.AUTHORIZATION, "Bearer " + jwt);
+        accessor.setLeaveMutable(true);
+        Message<byte[]> frame = MessageBuilder.createMessage(new byte[0], accessor.getMessageHeaders());
+
+        interceptor.preSend(frame, NO_OP_CHANNEL);
+        assertThat(accessor.getUser()).isNotNull();
+        assertThat(accessor.getUser().getName()).isEqualTo(activeUserId.toString());
     }
 
     @Test
@@ -116,9 +190,18 @@ class WebSocketConfigTest {
         Message<?> allowedChatQueue = buildFrame(StompCommand.SUBSCRIBE, "/user/queue/chat", principal);
         assertThat(interceptor.preSend(allowedChatQueue, NO_OP_CHANNEL)).isSameAs(allowedChatQueue);
 
+        Message<?> allowedErrorQueue = buildFrame(StompCommand.SUBSCRIBE, "/user/queue/errors", principal);
+        assertThat(interceptor.preSend(allowedErrorQueue, NO_OP_CHANNEL)).isSameAs(allowedErrorQueue);
+
         Message<?> allowedOrderTopic = buildFrame(
                 StompCommand.SUBSCRIBE, "/topic/orders/" + authorizedOrderId + "/chat", principal);
         assertThat(interceptor.preSend(allowedOrderTopic, NO_OP_CHANNEL)).isSameAs(allowedOrderTopic);
+
+        Message<?> nonCanonicalUuidTopic = buildFrame(
+                StompCommand.SUBSCRIBE, "/topic/orders/" + authorizedOrderId.toString().toUpperCase() + "/chat", principal);
+        assertThatThrownBy(() -> interceptor.preSend(nonCanonicalUuidTopic, NO_OP_CHANNEL))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.FORBIDDEN));
 
         Message<?> forbiddenOrderTopic = buildFrame(
                 StompCommand.SUBSCRIBE, "/topic/orders/" + unauthorizedOrderId + "/chat", principal);

@@ -8,5 +8,5 @@ import java.util.UUID;
 
 public interface OrderChatMessageRepository extends JpaRepository<OrderChatMessageEntity, UUID> {
 
-    List<OrderChatMessageEntity> findByOrderIdOrderByCreatedAtAscIdAsc(UUID orderId);
+    List<OrderChatMessageEntity> findTop200ByOrderIdOrderByCreatedAtDescIdDesc(UUID orderId);
 }
