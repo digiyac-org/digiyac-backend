@@ -6,6 +6,7 @@ import com.digiyac.core.identity.AccountTier;
 import com.digiyac.core.identity.AdminIdentityFacade;
 import com.digiyac.core.identity.AdminRunnerKycView;
 import com.digiyac.core.identity.IdentityFacade;
+import com.digiyac.core.identity.OtpChannel;
 import com.digiyac.core.identity.RunnerEligibility;
 import com.digiyac.core.identity.RunnerKycRevokedEvent;
 import com.digiyac.core.identity.RunnerKycStatus;
@@ -22,6 +23,7 @@ import com.digiyac.core.identity.entity.UserEntity;
 import com.digiyac.core.identity.repository.RunnerProfileRepository;
 import com.digiyac.core.identity.repository.UserRepository;
 import com.digiyac.core.identity.security.JwtTokenService;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
@@ -32,6 +34,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
@@ -39,6 +42,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 @Service
@@ -51,6 +55,7 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
     private final JwtTokenService jwtTokenService;
     private final ApplicationEventPublisher eventPublisher;
     private final RefreshTokenRotationTx refreshTokenRotationTx;
+    private final Supplier<OtpVerificationService> otpVerificationServiceSupplier;
 
     public IdentityService(
             UserRepository userRepository,
@@ -58,7 +63,7 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
             PasswordEncoder passwordEncoder,
             JwtTokenService jwtTokenService
     ) {
-        this(userRepository, runnerProfileRepository, passwordEncoder, jwtTokenService, null, null);
+        this(userRepository, runnerProfileRepository, passwordEncoder, jwtTokenService, null, null, () -> null);
     }
 
     public IdentityService(
@@ -68,7 +73,38 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
             JwtTokenService jwtTokenService,
             ApplicationEventPublisher eventPublisher
     ) {
-        this(userRepository, runnerProfileRepository, passwordEncoder, jwtTokenService, eventPublisher, null);
+        this(userRepository, runnerProfileRepository, passwordEncoder, jwtTokenService, eventPublisher, null, () -> null);
+    }
+
+    public IdentityService(
+            UserRepository userRepository,
+            RunnerProfileRepository runnerProfileRepository,
+            PasswordEncoder passwordEncoder,
+            JwtTokenService jwtTokenService,
+            ApplicationEventPublisher eventPublisher,
+            RefreshTokenRotationTx refreshTokenRotationTx
+    ) {
+        this(userRepository, runnerProfileRepository, passwordEncoder, jwtTokenService, eventPublisher, refreshTokenRotationTx, () -> null);
+    }
+
+    public IdentityService(
+            UserRepository userRepository,
+            RunnerProfileRepository runnerProfileRepository,
+            PasswordEncoder passwordEncoder,
+            JwtTokenService jwtTokenService,
+            ApplicationEventPublisher eventPublisher,
+            RefreshTokenRotationTx refreshTokenRotationTx,
+            OtpVerificationService otpVerificationService
+    ) {
+        this(
+                userRepository,
+                runnerProfileRepository,
+                passwordEncoder,
+                jwtTokenService,
+                eventPublisher,
+                refreshTokenRotationTx,
+                () -> otpVerificationService
+        );
     }
 
     @Autowired
@@ -78,7 +114,28 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
             PasswordEncoder passwordEncoder,
             JwtTokenService jwtTokenService,
             ApplicationEventPublisher eventPublisher,
-            @Autowired(required = false) RefreshTokenRotationTx refreshTokenRotationTx
+            @Autowired(required = false) RefreshTokenRotationTx refreshTokenRotationTx,
+            ObjectProvider<OtpVerificationService> otpVerificationServiceProvider
+    ) {
+        this(
+                userRepository,
+                runnerProfileRepository,
+                passwordEncoder,
+                jwtTokenService,
+                eventPublisher,
+                refreshTokenRotationTx,
+                () -> otpVerificationServiceProvider != null ? otpVerificationServiceProvider.getIfAvailable() : null
+        );
+    }
+
+    private IdentityService(
+            UserRepository userRepository,
+            RunnerProfileRepository runnerProfileRepository,
+            PasswordEncoder passwordEncoder,
+            JwtTokenService jwtTokenService,
+            ApplicationEventPublisher eventPublisher,
+            RefreshTokenRotationTx refreshTokenRotationTx,
+            Supplier<OtpVerificationService> otpVerificationServiceSupplier
     ) {
         this.userRepository = userRepository;
         this.runnerProfileRepository = runnerProfileRepository;
@@ -86,6 +143,7 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
         this.jwtTokenService = jwtTokenService;
         this.eventPublisher = eventPublisher;
         this.refreshTokenRotationTx = refreshTokenRotationTx;
+        this.otpVerificationServiceSupplier = otpVerificationServiceSupplier;
     }
 
     @Transactional
@@ -98,13 +156,46 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
         }
         String passwordHash = passwordEncoder.encode(request.password());
 
-        if (userRepository.findByPhone(phone).isPresent()) {
-            throw DomainException.conflict("Phone number is already registered; please sign in");
+        OtpVerificationService otpService = otpVerificationServiceSupplier.get();
+        boolean hasOtpToken = request.otpVerificationToken() != null && !request.otpVerificationToken().isBlank();
+        if (hasOtpToken && otpService == null) {
+            throw new DomainException(HttpStatus.SERVICE_UNAVAILABLE, "OTP verification service is unavailable");
+        }
+
+        Optional<UserEntity> existingByPhone = userRepository.findByPhone(phone);
+        if (existingByPhone.isPresent()) {
+            UserEntity existing = userRepository.findByIdForUpdate(existingByPhone.get().getId())
+                    .orElse(existingByPhone.get());
+            if (existing.getAccountTier() != AccountTier.LIGHT || existing.isSuspended()) {
+                throw DomainException.conflict("Phone number is already registered; please sign in");
+            }
+            // Only allow upgrading a LIGHT guest account when ownership of this phone number
+            // is cryptographically proven via a verified SMS/WhatsApp SIGNUP OTP token.
+            if (!hasOtpToken) {
+                throw DomainException.conflict("Phone number is already registered; please sign in");
+            }
+            if (userRepository.existsByEmailIgnoreCase(email)) {
+                throw DomainException.conflict("Email is already registered");
+            }
+            otpService.consumeSignupVerificationToken(request.otpVerificationToken(), phone, email, true);
+            existing.upgradeToStandard(request.universityId(), request.fullName().trim(), email, passwordHash);
+            existing.markPhoneVerified(Instant.now());
+            // Invalidate every pre-upgrade guest JWT and refresh token to prevent session fixation / pre-account takeover.
+            existing.incrementTokenVersion();
+            if (refreshTokenRotationTx != null) {
+                refreshTokenRotationTx.revokeAllActiveTokensForUser(existing.getId());
+            }
+            UserEntity upgraded = userRepository.save(existing);
+            return buildAuthResponse(upgraded);
         }
 
         if (userRepository.existsByEmailIgnoreCase(email)) {
             throw DomainException.conflict("Email is already registered");
         }
+
+        Optional<OtpChannel> verifiedChannel = otpService != null
+                ? otpService.consumeSignupVerificationToken(request.otpVerificationToken(), phone, email, false)
+                : Optional.empty();
 
         UserEntity created = new UserEntity(
                 request.universityId(),
@@ -115,6 +206,14 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
                 UserRole.CUSTOMER,
                 AccountTier.STANDARD
         );
+        if (verifiedChannel.isPresent()) {
+            Instant verifiedAt = Instant.now();
+            if (verifiedChannel.get() == OtpChannel.EMAIL) {
+                created.markEmailVerified(verifiedAt);
+            } else {
+                created.markPhoneVerified(verifiedAt);
+            }
+        }
         UserEntity saved = userRepository.save(created);
         return buildAuthResponse(saved);
     }
@@ -129,7 +228,7 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
         String raw = request.identifier().trim();
         Optional<UUID> userIdOpt = raw.contains("@")
                 ? userRepository.findIdByEmailIgnoreCase(normalizeEmail(raw))
-                : userRepository.findIdByPhone(normalizePhone(raw));
+                : userRepository.findIdByPhone(normalizePhoneForLookup(raw));
 
         UUID userId = userIdOpt.orElseThrow(() -> DomainException.unauthorized("Invalid credentials"));
         // Lock users row before hydrating entity & verifying password/minting refresh token (no stale L1 cache).
@@ -393,7 +492,25 @@ public class IdentityService implements IdentityFacade, AdminIdentityFacade {
     }
 
     static String normalizePhone(String phone) {
-        return phone.trim().replaceAll("\\s+", "");
+        return OtpVerificationService.normalizePhoneE164(phone);
+    }
+
+    /**
+     * Non-throwing canonicalization for lookup paths ({@code login}, {@code requestPasswordReset})
+     * so malformed identifiers return uniform {@code 401}/silent responses instead of leaking validation errors.
+     */
+    static String normalizePhoneForLookup(String phone) {
+        if (phone == null || phone.isBlank()) {
+            return "";
+        }
+        String compact = phone.trim().replaceAll("[\\s()-]+", "");
+        if (compact.matches("^0[0-9]{9}$")) {
+            return "+233" + compact.substring(1);
+        }
+        if (compact.matches("^233[0-9]{9}$")) {
+            return "+" + compact;
+        }
+        return compact;
     }
 
     static String normalizeEmail(String email) {

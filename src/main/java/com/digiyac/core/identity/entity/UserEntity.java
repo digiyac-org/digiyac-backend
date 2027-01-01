@@ -53,6 +53,12 @@ public class UserEntity {
     @Column(name = "token_version", nullable = false)
     private long tokenVersion = 0L;
 
+    @Column(name = "phone_verified_at")
+    private Instant phoneVerifiedAt;
+
+    @Column(name = "email_verified_at")
+    private Instant emailVerifiedAt;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt = Instant.now();
 
@@ -102,6 +108,18 @@ public class UserEntity {
         this.tokenVersion++;
     }
 
+    public void markPhoneVerified(Instant verifiedAt) {
+        if (verifiedAt != null && this.phoneVerifiedAt == null) {
+            this.phoneVerifiedAt = verifiedAt;
+        }
+    }
+
+    public void markEmailVerified(Instant verifiedAt) {
+        if (verifiedAt != null && this.emailVerifiedAt == null) {
+            this.emailVerifiedAt = verifiedAt;
+        }
+    }
+
     public UUID getId() { return id; }
     public void setIdForTest(UUID id) { this.id = id; }
     public UUID getUniversityId() { return universityId; }
@@ -114,10 +132,23 @@ public class UserEntity {
     public boolean isSuspended() { return suspended; }
     public void setSuspendedForTest(boolean suspended) { this.suspended = suspended; }
     public long getTokenVersion() { return tokenVersion; }
+    public Instant getPhoneVerifiedAt() { return phoneVerifiedAt; }
+    public Instant getEmailVerifiedAt() { return emailVerifiedAt; }
     public Instant getCreatedAt() { return createdAt; }
 
     public UserSummary toSummary() {
-        return new UserSummary(id, universityId, fullName, phone, email, role, accountTier, suspended);
+        return new UserSummary(
+                id,
+                universityId,
+                fullName,
+                phone,
+                email,
+                role,
+                accountTier,
+                suspended,
+                phoneVerifiedAt != null,
+                emailVerifiedAt != null
+        );
     }
 
     public AuthenticatedUser toAuthenticatedUser() {

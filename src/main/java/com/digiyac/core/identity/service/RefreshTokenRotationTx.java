@@ -88,6 +88,19 @@ public class RefreshTokenRotationTx {
         );
     }
 
+    /**
+     * Revokes every still-active refresh token belonging to {@code userId}.
+     * Caller must hold the {@code users} row lock first to preserve global lock ordering
+     * ({@code users} -> {@code auth_refresh_tokens}).
+     */
+    @Transactional
+    public void revokeAllActiveTokensForUser(UUID userId) {
+        if (userId == null) {
+            return;
+        }
+        refreshTokenRepository.revokeAllActiveByUserId(userId, clock.instant());
+    }
+
     @Transactional
     public RotationOutcome rotateRefreshToken(String rawRefreshToken) {
         if (rawRefreshToken == null || rawRefreshToken.isBlank()) {

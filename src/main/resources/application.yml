@@ -62,6 +62,25 @@ digiyac:
     password-reset:
       ttl-seconds: ${PASSWORD_RESET_TTL_SECONDS:900}
       cooldown-seconds: ${PASSWORD_RESET_COOLDOWN_SECONDS:60}
+    otp:
+      hmac-secret: ${OTP_HMAC_SECRET:}
+      ttl-seconds: ${OTP_TTL_SECONDS:600}
+      cooldown-seconds: ${OTP_COOLDOWN_SECONDS:60}
+      verification-ttl-seconds: ${OTP_VERIFICATION_TTL_SECONDS:900}
+      required-on-register: ${OTP_REQUIRED_ON_REGISTER:false}
+  notifications:
+    app-base-url: ${DIGIYAC_APP_BASE_URL:http://localhost:3000}
+    transactional-alerts-enabled: ${TRANSACTIONAL_ALERTS_ENABLED:true}
+    connect-timeout-ms: ${NOTIFICATIONS_CONNECT_TIMEOUT_MS:5000}
+    read-timeout-ms: ${NOTIFICATIONS_READ_TIMEOUT_MS:10000}
+    arkesel:
+      api-key: ${ARKESEL_API_KEY:}
+      base-url: ${ARKESEL_BASE_URL:https://sms.arkesel.com}
+      sender-id: ${ARKESEL_SENDER_ID:DIGIYAC}
+    resend:
+      api-key: ${RESEND_API_KEY:}
+      base-url: ${RESEND_BASE_URL:https://api.resend.com}
+      from-address: ${RESEND_FROM_ADDRESS:DIGIYAC <no-reply@digiyac.com>}
   wallet:
     default-debt-limit-minor: ${DEFAULT_DEBT_LIMIT_MINOR:5000}
   admin:
