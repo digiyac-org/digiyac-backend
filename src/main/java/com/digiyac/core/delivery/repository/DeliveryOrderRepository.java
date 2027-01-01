@@ -19,6 +19,9 @@ public interface DeliveryOrderRepository extends JpaRepository<DeliveryOrderEnti
 
     List<DeliveryOrderEntity> findByRunnerIdAndStatusInOrderByCreatedAtDesc(UUID runnerId, Collection<OrderStatus> statuses);
 
+    List<DeliveryOrderEntity> findByRunnerIdAndFulfillmentModeAndStatusInOrderByCreatedAtDesc(
+            UUID runnerId, FulfillmentMode fulfillmentMode, Collection<OrderStatus> statuses);
+
     List<DeliveryOrderEntity> findByUniversityIdAndStatusOrderByCreatedAtAsc(UUID universityId, OrderStatus status);
 
     List<DeliveryOrderEntity> findByStatusOrderByCreatedAtAsc(OrderStatus status);

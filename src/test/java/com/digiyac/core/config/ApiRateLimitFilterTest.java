@@ -108,5 +108,33 @@ class ApiRateLimitFilterTest {
             filter.doFilter(refreshReq, refreshRes, new MockFilterChain());
             assertThat(refreshRes.getStatus()).isEqualTo(200);
         }
+
+        // Public live tracking endpoint supports 60 req/min per IP (campus NAT safe while curbing scraping)
+        for (int i = 0; i < 60; i++) {
+            MockHttpServletRequest trackReq = new MockHttpServletRequest("GET", "/api/v1/deliveries/track/DGY-LIVE99");
+            trackReq.setRemoteAddr("10.0.0.6");
+            MockHttpServletResponse trackRes = new MockHttpServletResponse();
+            filter.doFilter(trackReq, trackRes, new MockFilterChain());
+            assertThat(trackRes.getStatus()).isEqualTo(200);
+        }
+        MockHttpServletRequest blockedTrack = new MockHttpServletRequest("GET", "/api/v1/deliveries/track/DGY-LIVE99");
+        blockedTrack.setRemoteAddr("10.0.0.6");
+        MockHttpServletResponse blockedTrackRes = new MockHttpServletResponse();
+        filter.doFilter(blockedTrack, blockedTrackRes, new MockFilterChain());
+        assertThat(blockedTrackRes.getStatus()).isEqualTo(429);
+
+        // Courier telemetry & presence endpoints enforce NAT-safe 240 req/min IP burst ceiling
+        for (int i = 0; i < 240; i++) {
+            MockHttpServletRequest telReq = new MockHttpServletRequest("POST", "/api/v1/dispatch/telemetry");
+            telReq.setRemoteAddr("10.0.0.7");
+            MockHttpServletResponse telRes = new MockHttpServletResponse();
+            filter.doFilter(telReq, telRes, new MockFilterChain());
+            assertThat(telRes.getStatus()).isEqualTo(200);
+        }
+        MockHttpServletRequest blockedTel = new MockHttpServletRequest("POST", "/api/v1/dispatch/telemetry");
+        blockedTel.setRemoteAddr("10.0.0.7");
+        MockHttpServletResponse blockedTelRes = new MockHttpServletResponse();
+        filter.doFilter(blockedTel, blockedTelRes, new MockFilterChain());
+        assertThat(blockedTelRes.getStatus()).isEqualTo(429);
     }
 }

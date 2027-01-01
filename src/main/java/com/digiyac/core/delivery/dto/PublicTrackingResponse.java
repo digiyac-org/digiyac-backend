@@ -22,9 +22,14 @@ public record PublicTrackingResponse(
         String currency,
         long deliveryFeeMinor,
         Instant waitingTimerStartedAt,
-        Instant deliveredAt
+        Instant deliveredAt,
+        LiveCourierLocationView liveCourier
 ) {
     public static PublicTrackingResponse from(DeliveryOrderEntity e) {
+        return from(e, null);
+    }
+
+    public static PublicTrackingResponse from(DeliveryOrderEntity e, LiveCourierLocationView liveCourier) {
         return new PublicTrackingResponse(
                 e.getTrackingCode(),
                 e.getStatus(),
@@ -38,7 +43,8 @@ public record PublicTrackingResponse(
                 e.getCurrency(),
                 e.getDeliveryFeeMinor(),
                 e.getArrivedDropoffAt(),
-                e.getDeliveredAt()
+                e.getDeliveredAt(),
+                liveCourier
         );
     }
 }

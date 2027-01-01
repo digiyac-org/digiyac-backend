@@ -245,6 +245,9 @@ class WebSocketConfigTest {
         Message<?> allowedChatQueue = buildFrame(StompCommand.SUBSCRIBE, "/user/queue/chat", principal);
         assertThat(interceptor.preSend(allowedChatQueue, NO_OP_CHANNEL)).isSameAs(allowedChatQueue);
 
+        Message<?> allowedTrackingQueue = buildFrame(StompCommand.SUBSCRIBE, "/user/queue/tracking", principal);
+        assertThat(interceptor.preSend(allowedTrackingQueue, NO_OP_CHANNEL)).isSameAs(allowedTrackingQueue);
+
         Message<?> allowedErrorQueue = buildFrame(StompCommand.SUBSCRIBE, "/user/queue/errors", principal);
         assertThat(interceptor.preSend(allowedErrorQueue, NO_OP_CHANNEL)).isSameAs(allowedErrorQueue);
 
@@ -252,15 +255,31 @@ class WebSocketConfigTest {
                 StompCommand.SUBSCRIBE, "/topic/orders/" + authorizedOrderId + "/chat", principal);
         assertThat(interceptor.preSend(allowedOrderTopic, NO_OP_CHANNEL)).isSameAs(allowedOrderTopic);
 
+        Message<?> allowedTrackingTopic = buildFrame(
+                StompCommand.SUBSCRIBE, "/topic/orders/" + authorizedOrderId + "/tracking", principal);
+        assertThat(interceptor.preSend(allowedTrackingTopic, NO_OP_CHANNEL)).isSameAs(allowedTrackingTopic);
+
         Message<?> nonCanonicalUuidTopic = buildFrame(
                 StompCommand.SUBSCRIBE, "/topic/orders/" + authorizedOrderId.toString().toUpperCase() + "/chat", principal);
         assertThatThrownBy(() -> interceptor.preSend(nonCanonicalUuidTopic, NO_OP_CHANNEL))
                 .isInstanceOf(DomainException.class)
                 .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.FORBIDDEN));
 
+        Message<?> nonCanonicalTrackingTopic = buildFrame(
+                StompCommand.SUBSCRIBE, "/topic/orders/" + authorizedOrderId.toString().toUpperCase() + "/tracking", principal);
+        assertThatThrownBy(() -> interceptor.preSend(nonCanonicalTrackingTopic, NO_OP_CHANNEL))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.FORBIDDEN));
+
         Message<?> forbiddenOrderTopic = buildFrame(
                 StompCommand.SUBSCRIBE, "/topic/orders/" + unauthorizedOrderId + "/chat", principal);
         assertThatThrownBy(() -> interceptor.preSend(forbiddenOrderTopic, NO_OP_CHANNEL))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.FORBIDDEN));
+
+        Message<?> forbiddenTrackingTopic = buildFrame(
+                StompCommand.SUBSCRIBE, "/topic/orders/" + unauthorizedOrderId + "/tracking", principal);
+        assertThatThrownBy(() -> interceptor.preSend(forbiddenTrackingTopic, NO_OP_CHANNEL))
                 .isInstanceOf(DomainException.class)
                 .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.FORBIDDEN));
 

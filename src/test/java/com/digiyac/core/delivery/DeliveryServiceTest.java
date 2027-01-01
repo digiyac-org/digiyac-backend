@@ -6,15 +6,23 @@ import com.digiyac.core.delivery.dto.CompleteDeliveryRequest;
 import com.digiyac.core.delivery.dto.ConfirmPickupRequest;
 import com.digiyac.core.delivery.dto.CreateDeliveryOrderRequest;
 import com.digiyac.core.delivery.dto.DeliveryOrderResponse;
+import com.digiyac.core.delivery.dto.DisputeOrderRequest;
 import com.digiyac.core.delivery.dto.GeoLocationRequest;
 import com.digiyac.core.delivery.dto.OrderCreatedResponse;
+import com.digiyac.core.delivery.dto.PublicTrackingResponse;
 import com.digiyac.core.delivery.entity.DeliveryOrderEntity;
 import com.digiyac.core.delivery.event.OrderCancelledEvent;
 import com.digiyac.core.delivery.event.OrderReadyForDispatchEvent;
+import com.digiyac.core.delivery.event.OrderTrackingStateChangedEvent;
+import com.digiyac.core.delivery.port.ActiveRunnerOrderView;
 import com.digiyac.core.delivery.port.DeliverySettlementPort;
 import com.digiyac.core.delivery.repository.DeliveryOrderRepository;
 import com.digiyac.core.delivery.service.DefaultDeliveryPricingAdapter;
 import com.digiyac.core.delivery.service.DeliveryService;
+import com.digiyac.core.geo.CourierTelemetry;
+import com.digiyac.core.geo.CourierTelemetryPort;
+import com.digiyac.core.geo.NearbyRunner;
+import com.digiyac.core.geo.RunnerPresencePort;
 import com.digiyac.core.identity.AccountTier;
 import com.digiyac.core.identity.AuthenticatedUser;
 import com.digiyac.core.identity.IdentityFacade;
@@ -101,6 +109,25 @@ class DeliveryServiceTest {
                     case "findByTrackingCode" -> orders.values().stream()
                             .filter(o -> o.getTrackingCode().equals(args[0]))
                             .findFirst();
+                    case "findByRunnerIdAndStatusInOrderByCreatedAtDesc" -> {
+                        UUID targetRunnerId = (UUID) args[0];
+                        @SuppressWarnings("unchecked")
+                        java.util.Collection<OrderStatus> statuses = (java.util.Collection<OrderStatus>) args[1];
+                        yield orders.values().stream()
+                                .filter(o -> targetRunnerId.equals(o.getRunnerId()) && statuses.contains(o.getStatus()))
+                                .toList();
+                    }
+                    case "findByRunnerIdAndFulfillmentModeAndStatusInOrderByCreatedAtDesc" -> {
+                        UUID targetRunnerId = (UUID) args[0];
+                        FulfillmentMode mode = (FulfillmentMode) args[1];
+                        @SuppressWarnings("unchecked")
+                        java.util.Collection<OrderStatus> statuses = (java.util.Collection<OrderStatus>) args[2];
+                        yield orders.values().stream()
+                                .filter(o -> targetRunnerId.equals(o.getRunnerId())
+                                        && o.getFulfillmentMode() == mode
+                                        && statuses.contains(o.getStatus()))
+                                .toList();
+                    }
                     case "findByFulfillmentModeAndStatusAndUpdatedAtBefore" -> {
                         FulfillmentMode mode = (FulfillmentMode) args[0];
                         OrderStatus status = (OrderStatus) args[1];
@@ -663,5 +690,176 @@ class DeliveryServiceTest {
         assertThat(created.order().prohibitedItemsConfirmed()).isTrue();
         assertThat(created.order().prohibitedItemsConfirmedAt()).isNotNull();
         assertThat(orders.get(created.order().id()).getProhibitedItemsConfirmedBy()).isEqualTo(senderId);
+    }
+
+    @Test
+    void trackByCodeExposesLiveCourierOnlyForActiveOnlineOnDemandAndStripsTerminalStaleOrCorridor() {
+        Instant now = Instant.parse("2026-12-31T14:00:00Z");
+        Map<UUID, CourierTelemetry> telemetryStore = new HashMap<>();
+        Set<UUID> onlineRunners = new HashSet<>(Set.of(runnerId));
+        CourierTelemetryPort telemetryPort = new CourierTelemetryPort() {
+            @Override
+            public void recordTelemetry(UUID rId, CourierTelemetry telemetry) {
+                telemetryStore.put(rId, telemetry);
+            }
+
+            @Override
+            public Optional<CourierTelemetry> findLatestTelemetry(UUID rId) {
+                return Optional.ofNullable(telemetryStore.get(rId));
+            }
+
+            @Override
+            public void clearTelemetry(UUID rId) {
+                telemetryStore.remove(rId);
+            }
+        };
+        RunnerPresencePort presencePort = new RunnerPresencePort() {
+            @Override public void markOnline(UUID u, UUID r, double lat, double lng) { onlineRunners.add(r); }
+            @Override public void markOffline(UUID u, UUID r) { onlineRunners.remove(r); }
+            @Override public boolean isOnline(UUID r) { return onlineRunners.contains(r); }
+            @Override public List<NearbyRunner> findNearbyOnlineRunners(UUID u, double lat, double lng, double rad, int lim) { return List.of(); }
+        };
+
+        DeliveryService trackedService = new DeliveryService(
+                orderRepository,
+                identityFacade,
+                new DefaultDeliveryPricingAdapter(),
+                settlementPort,
+                new BCryptPasswordEncoder(),
+                publishedEvents::add,
+                telemetryPort,
+                presencePort,
+                90L,
+                Clock.fixed(now, ZoneOffset.UTC)
+        );
+
+        telemetryStore.put(runnerId, new CourierTelemetry(4.9085, -1.7565, 135.0, 6.5, "BIKE", now));
+
+        OrderCreatedResponse created = trackedService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "TTU Main Gate", "Market Circle",
+                4.9091, -1.7564, 4.9001, -1.7660,
+                "Ama", "+233241119999", "Laptop bag",
+                PaymentMode.ESCROW, true
+        ));
+        UUID orderId = created.order().id();
+        String code = created.order().trackingCode();
+
+        // AWAITING_PAYMENT & SEARCHING_RUNNER must never leak courier coordinates
+        assertThat(trackedService.trackByCode(code).liveCourier()).isNull();
+        trackedService.confirmEscrowPayment(orderId);
+        assertThat(trackedService.trackByCode(code).liveCourier()).isNull();
+
+        // ASSIGNED -> TO_PICKUP + emits OrderTrackingStateChangedEvent
+        trackedService.acceptOrder(orderId, runnerId);
+        PublicTrackingResponse assignedTrack = trackedService.trackByCode(code);
+        assertThat(assignedTrack.liveCourier()).isNotNull();
+        assertThat(assignedTrack.liveCourier().leg()).isEqualTo("TO_PICKUP");
+        assertThat(assignedTrack.liveCourier().lat()).isEqualTo(4.9085);
+        assertThat(assignedTrack.liveCourier().headingDegrees()).isEqualTo(135.0);
+        assertThat(publishedEvents).anyMatch(e -> e instanceof OrderTrackingStateChangedEvent ev
+                && ev.orderId().equals(orderId) && ev.status() == OrderStatus.ASSIGNED);
+
+        List<ActiveRunnerOrderView> activeForRunner = trackedService.findActiveOrdersForRunner(runnerId);
+        assertThat(activeForRunner).hasSize(1);
+        assertThat(activeForRunner.getFirst().orderId()).isEqualTo(orderId);
+
+        // Offline courier or stale telemetry (> 90s) returns liveCourier = null
+        onlineRunners.remove(runnerId);
+        assertThat(trackedService.trackByCode(code).liveCourier()).isNull();
+        onlineRunners.add(runnerId);
+        telemetryStore.put(runnerId, new CourierTelemetry(4.9085, -1.7565, 135.0, 6.5, "BIKE", now.minusSeconds(95)));
+        assertThat(trackedService.trackByCode(code).liveCourier()).isNull();
+        telemetryStore.put(runnerId, new CourierTelemetry(4.9085, -1.7565, 135.0, 6.5, "BIKE", now));
+
+        // ARRIVED_PICKUP -> AT_PICKUP
+        trackedService.arriveAtPickup(orderId, runnerId, new GeoLocationRequest(4.9091, -1.7564));
+        assertThat(trackedService.trackByCode(code).liveCourier().leg()).isEqualTo("AT_PICKUP");
+
+        // IN_TRANSIT -> TO_DROPOFF
+        trackedService.confirmPickup(orderId, runnerId,
+                new ConfirmPickupRequest("https://cdn.digiyac.gh/p.jpg", created.pickupCode()));
+        assertThat(trackedService.trackByCode(code).liveCourier().leg()).isEqualTo("TO_DROPOFF");
+        assertThat(trackedService.trackByCode(code).liveCourier().etaMinutes()).isPositive();
+
+        // Arrived at dropoff (courier positioned near dropoff) -> AT_DROPOFF with 0 min ETA
+        telemetryStore.put(runnerId, new CourierTelemetry(4.90015, -1.76605, 135.0, 0.2, "BIKE", now));
+        trackedService.arriveAtDropoff(orderId, runnerId, new GeoLocationRequest(4.9001, -1.7660));
+        PublicTrackingResponse arrivedDropoffTrack = trackedService.trackByCode(code);
+        assertThat(arrivedDropoffTrack.liveCourier().leg()).isEqualTo("AT_DROPOFF");
+        assertThat(arrivedDropoffTrack.liveCourier().etaMinutes()).isZero();
+
+        // DELIVERED -> liveCourier MUST be strictly null even though courier telemetry is still in Redis!
+        trackedService.completeDelivery(orderId, runnerId, new CompleteDeliveryRequest(created.deliveryOtp()));
+        assertThat(telemetryStore).containsKey(runnerId);
+        assertThat(trackedService.trackByCode(code).liveCourier()).isNull();
+        assertThat(trackedService.findActiveOrdersForRunner(runnerId)).isEmpty();
+        assertThat(publishedEvents).anyMatch(e -> e instanceof OrderTrackingStateChangedEvent ev
+                && ev.orderId().equals(orderId) && ev.status() == OrderStatus.DELIVERED && ev.isTerminal());
+
+        // DISPUTED order strictly strips liveCourier
+        OrderCreatedResponse disputed = trackedService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "TTU Main Gate", "Market Circle",
+                4.9091, -1.7564, 4.9001, -1.7660,
+                "Esi", "+233241118888", "Parcel",
+                PaymentMode.PAY_ON_DELIVERY, true
+        ));
+        trackedService.acceptOrder(disputed.order().id(), runnerId);
+        trackedService.arriveAtPickup(disputed.order().id(), runnerId, new GeoLocationRequest(4.9091, -1.7564));
+        trackedService.confirmPickup(disputed.order().id(), runnerId,
+                new ConfirmPickupRequest("https://cdn.digiyac.gh/p2.jpg", disputed.pickupCode()));
+        assertThat(trackedService.trackByCode(disputed.order().trackingCode()).liveCourier()).isNotNull();
+        trackedService.disputeOrder(
+                disputed.order().id(),
+                new AuthenticatedUser(senderId, UserRole.CUSTOMER, campusId, "+233240000000"),
+                new DisputeOrderRequest("Damaged box")
+        );
+        assertThat(trackedService.trackByCode(disputed.order().trackingCode()).liveCourier()).isNull();
+
+        // CANCELLED / REFUNDED orders strictly return liveCourier = null
+        OrderCreatedResponse cancelled = trackedService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "TTU Main Gate", "Market Circle",
+                4.9091, -1.7564, 4.9001, -1.7660,
+                "Kojo", "+233241117777", "Charger",
+                PaymentMode.ESCROW, true
+        ));
+        trackedService.confirmEscrowPayment(cancelled.order().id());
+        lockedEscrowOrderIds.add(cancelled.order().id());
+        DeliveryOrderResponse refunded = trackedService.cancelOrder(
+                cancelled.order().id(),
+                new AuthenticatedUser(senderId, UserRole.CUSTOMER, campusId, "+233240000000")
+        );
+        assertThat(refunded.status()).isEqualTo(OrderStatus.REFUNDED);
+        assertThat(trackedService.trackByCode(cancelled.order().trackingCode()).liveCourier()).isNull();
+
+        OrderCreatedResponse plainCancelled = trackedService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "TTU Main Gate", "Market Circle",
+                4.9091, -1.7564, 4.9001, -1.7660,
+                "Kojo", "+233241117778", "Notebook",
+                PaymentMode.PAY_ON_DELIVERY, true
+        ));
+        DeliveryOrderResponse cancelledResp = trackedService.cancelOrder(
+                plainCancelled.order().id(),
+                new AuthenticatedUser(senderId, UserRole.CUSTOMER, campusId, "+233240000000")
+        );
+        assertThat(cancelledResp.status()).isEqualTo(OrderStatus.CANCELLED);
+        assertThat(trackedService.trackByCode(plainCancelled.order().trackingCode()).liveCourier()).isNull();
+
+        // CORRIDOR_TRIP order NEVER leaks traveler GPS via REST or findActiveOrdersForRunner
+        OrderCreatedResponse corridor = trackedService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "Takoradi", "Accra",
+                4.9091, -1.7564, 4.9091, -1.7564,
+                "Yaw", "+233241116666", "Inter-city bag",
+                PaymentMode.ESCROW, true
+        ));
+        orders.get(corridor.order().id()).attachCorridorTrip(UUID.randomUUID(), ParcelSize.SMALL_BOX, runnerId);
+        trackedService.confirmEscrowPayment(corridor.order().id());
+        assertThat(orders.get(corridor.order().id()).getStatus()).isEqualTo(OrderStatus.ASSIGNED);
+        assertThat(trackedService.trackByCode(corridor.order().trackingCode()).liveCourier()).isNull();
+        assertThat(trackedService.findActiveOrdersForRunner(runnerId)).isEmpty();
     }
 }
