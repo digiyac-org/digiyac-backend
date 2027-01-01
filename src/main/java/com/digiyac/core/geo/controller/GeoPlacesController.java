@@ -26,9 +26,18 @@ public class GeoPlacesController {
             @RequestParam(name = "q", defaultValue = "") String query,
             @RequestParam(name = "lat", required = false) Double biasLat,
             @RequestParam(name = "lng", required = false) Double biasLng,
-            @RequestParam(name = "limit", defaultValue = "6") int limit
+            @RequestParam(name = "limit", defaultValue = "6") int limit,
+            @RequestParam(name = "sessionToken", required = false) String sessionToken
     ) {
-        return ApiResponse.ok(geoPlacesService.searchPlaces(query, biasLat, biasLng, limit));
+        return ApiResponse.ok(geoPlacesService.searchPlaces(query, biasLat, biasLng, limit, sessionToken));
+    }
+
+    @GetMapping("/details")
+    public ApiResponse<PlaceSuggestionDto> getPlaceDetails(
+            @RequestParam(name = "placeId") String placeId,
+            @RequestParam(name = "sessionToken", required = false) String sessionToken
+    ) {
+        return ApiResponse.ok(geoPlacesService.getPlaceDetails(placeId, sessionToken));
     }
 
     @GetMapping("/reverse")

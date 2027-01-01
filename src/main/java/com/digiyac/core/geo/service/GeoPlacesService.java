@@ -3,6 +3,7 @@ package com.digiyac.core.geo.service;
 import com.digiyac.core.common.DomainException;
 import com.digiyac.core.geo.dto.PlaceSuggestionDto;
 import com.digiyac.core.geo.dto.ReverseGeocodeResponse;
+import com.digiyac.core.geo.repository.GeoPlaceCatalogRepository;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -36,16 +37,25 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * Ghana-wide dynamic place autocomplete and reverse geocoding backed by Redis caching,
- * single-flight coalescing, bounded non-redirecting HTTP reads, provider circuit breakers,
- * and a zero-key OpenStreetMap (Photon + Nominatim) chain that automatically upgrades to
- * Mapbox Geocoding v6 or Google Places when server-side API keys are configured.
+ * Ghana-wide dynamic place autocomplete, place-details resolution, and reverse geocoding.
+ *
+ * Provider chain:
+ * 1. DIGIYAC proprietary Ghana catalog (PostgreSQL PostGIS + pg_trgm, sub-5ms, GH₵0)
+ * 2. Google Places API (New) — Autocomplete with Session Tokens + Place Details (or Text Search)
+ * 3. Mapbox Geocoding v6
+ * 4. OpenStreetMap Photon + Nominatim zero-key fallback
+ *
+ * Protected by Redis caching, single-flight coalescing, bounded non-redirecting HTTP reads,
+ * provider cooldown circuit breakers, Ghana bounding-box enforcement, and Nominatim pacing.
  */
 @Service
 public class GeoPlacesService {
@@ -65,10 +75,16 @@ public class GeoPlacesService {
     private static final int MAX_LIMIT = 8;
     private static final int MAX_RESPONSE_BYTES = 512 * 1024;
     private static final int MAX_TIMEOUT_MS = 15_000;
+    private static final double LOCAL_REVERSE_RADIUS_METERS = 120.0;
     private static final long PROVIDER_FAILURE_COOLDOWN_MS = 30_000L;
     private static final long PROVIDER_AUTH_COOLDOWN_MS = 300_000L;
     private static final long NOMINATIM_MIN_INTERVAL_MS = 1_100L;
     private static final Duration EMPTY_SEARCH_CACHE_TTL = Duration.ofMinutes(2);
+    private static final Duration PLACE_DETAILS_CACHE_TTL = Duration.ofHours(24);
+    private static final Pattern SAFE_PLACE_ID = Pattern.compile("^[A-Za-z0-9_-]{8,256}$");
+    private static final Pattern SAFE_SESSION_TOKEN = Pattern.compile("^[A-Za-z0-9_-]{8,128}$");
+    private static final Pattern GHANA_POST_GPS = Pattern.compile("^[A-Za-z]{2}-\\d{3,4}-\\d{4}$");
+    private static final Pattern COORDINATE_PAIR = Pattern.compile("^(-?\\d{1,2}(?:\\.\\d+)?)\\s*,\\s*(-?\\d{1,3}(?:\\.\\d+)?)$");
     private static final TypeReference<List<PlaceSuggestionDto>> PLACE_LIST_TYPE = new TypeReference<>() {};
 
     private final RestClient mapboxClient;
@@ -76,6 +92,7 @@ public class GeoPlacesService {
     private final RestClient googleGeocodeClient;
     private final RestClient photonClient;
     private final RestClient nominatimClient;
+    private final GeoPlaceCatalogRepository catalogRepository;
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
     private final String mapboxAccessToken;
@@ -92,12 +109,14 @@ public class GeoPlacesService {
 
     private final ConcurrentHashMap<String, Long> providerCooldownUntil = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, CompletableFuture<List<PlaceSuggestionDto>>> inflightSearches = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CompletableFuture<PlaceSuggestionDto>> inflightDetails = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, CompletableFuture<ReverseGeocodeResponse>> inflightReverses = new ConcurrentHashMap<>();
     private final Object nominatimPaceLock = new Object();
     private long lastNominatimCallMs = 0L;
 
     @Autowired
     public GeoPlacesService(
+            @Autowired(required = false) GeoPlaceCatalogRepository catalogRepository,
             @Autowired(required = false) StringRedisTemplate redisTemplate,
             ObjectMapper objectMapper,
             @Value("${digiyac.geo.mapbox.access-token:}") String mapboxAccessToken,
@@ -118,6 +137,7 @@ public class GeoPlacesService {
                 buildClient(connectTimeoutMs, readTimeoutMs),
                 buildClient(connectTimeoutMs, readTimeoutMs),
                 buildClient(connectTimeoutMs, readTimeoutMs),
+                catalogRepository,
                 redisTemplate,
                 objectMapper,
                 mapboxAccessToken,
@@ -159,6 +179,7 @@ public class GeoPlacesService {
                 googleGeocodeClient,
                 photonClient,
                 nominatimClient,
+                null,
                 redisTemplate,
                 objectMapper,
                 mapboxAccessToken,
@@ -195,11 +216,56 @@ public class GeoPlacesService {
             Duration reverseCacheTtl,
             Clock clock
     ) {
+        this(
+                mapboxClient,
+                googlePlacesClient,
+                googleGeocodeClient,
+                photonClient,
+                nominatimClient,
+                null,
+                redisTemplate,
+                objectMapper,
+                mapboxAccessToken,
+                mapboxBaseUrl,
+                googleApiKey,
+                googlePlacesBaseUrl,
+                googleGeocodeBaseUrl,
+                photonBaseUrl,
+                nominatimBaseUrl,
+                userAgent,
+                searchCacheTtl,
+                reverseCacheTtl,
+                clock
+        );
+    }
+
+    public GeoPlacesService(
+            RestClient mapboxClient,
+            RestClient googlePlacesClient,
+            RestClient googleGeocodeClient,
+            RestClient photonClient,
+            RestClient nominatimClient,
+            GeoPlaceCatalogRepository catalogRepository,
+            StringRedisTemplate redisTemplate,
+            ObjectMapper objectMapper,
+            String mapboxAccessToken,
+            String mapboxBaseUrl,
+            String googleApiKey,
+            String googlePlacesBaseUrl,
+            String googleGeocodeBaseUrl,
+            String photonBaseUrl,
+            String nominatimBaseUrl,
+            String userAgent,
+            Duration searchCacheTtl,
+            Duration reverseCacheTtl,
+            Clock clock
+    ) {
         this.mapboxClient = mapboxClient;
         this.googlePlacesClient = googlePlacesClient;
         this.googleGeocodeClient = googleGeocodeClient;
         this.photonClient = photonClient;
         this.nominatimClient = nominatimClient;
+        this.catalogRepository = catalogRepository;
         this.redisTemplate = redisTemplate;
         this.objectMapper = objectMapper;
         this.mapboxAccessToken = trimOrEmpty(mapboxAccessToken);
@@ -216,7 +282,18 @@ public class GeoPlacesService {
     }
 
     public List<PlaceSuggestionDto> searchPlaces(String rawQuery, Double biasLat, Double biasLng, int requestedLimit) {
+        return searchPlaces(rawQuery, biasLat, biasLng, requestedLimit, null);
+    }
+
+    public List<PlaceSuggestionDto> searchPlaces(
+            String rawQuery,
+            Double biasLat,
+            Double biasLng,
+            int requestedLimit,
+            String rawSessionToken
+    ) {
         boolean hasBias = validateOptionalCoordinates(biasLat, biasLng);
+        String sessionToken = validateOptionalSessionToken(rawSessionToken);
         if (rawQuery == null) {
             return List.of();
         }
@@ -234,28 +311,127 @@ public class GeoPlacesService {
             throw new DomainException(HttpStatus.BAD_REQUEST, "Search query is too long (max 120 characters)");
         }
 
+        // Direct coordinate paste support (e.g. "5.6037, -0.1870" shared from WhatsApp/Google Maps).
+        Matcher coordMatcher = COORDINATE_PAIR.matcher(query);
+        if (coordMatcher.matches()) {
+            Double pastedLat = parseDoubleOrNull(coordMatcher.group(1));
+            Double pastedLng = parseDoubleOrNull(coordMatcher.group(2));
+            if (isValidLatLng(pastedLat, pastedLng) && isWithinGhana(pastedLat, pastedLng)) {
+                ReverseGeocodeResponse resolved = reverseGeocode(pastedLat, pastedLng);
+                return List.of(new PlaceSuggestionDto(
+                        String.format(Locale.ROOT, "coord-%.5f-%.5f", pastedLat, pastedLng),
+                        resolved.name(),
+                        resolved.subtitle(),
+                        pastedLat,
+                        pastedLng,
+                        resolved.city(),
+                        resolved.region(),
+                        resolved.provider(),
+                        false,
+                        "COORDINATES",
+                        null
+                ));
+            }
+        }
+
         int limit = Math.max(1, Math.min(MAX_LIMIT, requestedLimit));
         // Ignore out-of-Ghana bias coordinates so arbitrary global jitter cannot bypass Redis cache.
         Double effectiveBiasLat = (hasBias && isWithinGhana(biasLat, biasLng)) ? snapGrid(biasLat, 0.05) : null;
         Double effectiveBiasLng = (hasBias && isWithinGhana(biasLat, biasLng)) ? snapGrid(biasLng, 0.05) : null;
 
+        // 1. Always query DIGIYAC's local Ghana POI catalog first (sub-5ms, GH₵0, reflects admin updates immediately).
+        List<PlaceSuggestionDto> localMatches = catalogRepository != null
+                ? catalogRepository.searchCatalog(query, effectiveBiasLat, effectiveBiasLng, limit)
+                : List.of();
+
+        // Exact GhanaPostGPS digital address match in our verified catalog needs no external call.
+        if (GHANA_POST_GPS.matcher(query).matches() && !localMatches.isEmpty()) {
+            String normalizedCode = query.toUpperCase(Locale.ROOT);
+            boolean exactDigitalHit = localMatches.stream()
+                    .anyMatch(item -> normalizedCode.equalsIgnoreCase(item.digitalAddress()));
+            if (exactDigitalHit) {
+                return deduplicate(localMatches, limit);
+            }
+        }
+
+        // 2. When Google Places is configured AND the client supplied a sessionToken, use Google's
+        // session-billed Autocomplete (New) directly without cross-user Redis cache so the sessionToken
+        // binds cleanly to the follow-up Place Details call (which IS cached 24h in Redis).
+        boolean googleAutocompleteEmpty = false;
+        if (sessionToken != null && !googleApiKey.isEmpty() && !isProviderCoolingDown("google-places")) {
+            List<PlaceSuggestionDto> googlePredictions =
+                    tryAutocompleteGooglePlaces(query, effectiveBiasLat, effectiveBiasLng, limit, sessionToken);
+            if (googlePredictions != null) {
+                if (!googlePredictions.isEmpty()) {
+                    return mergeCatalogAndExternal(localMatches, googlePredictions, limit);
+                }
+                googleAutocompleteEmpty = true;
+                // Google succeeded with 0 matches; return local matches if any without falling back to OSM noise.
+                if (!localMatches.isEmpty()) {
+                    return deduplicate(localMatches, limit);
+                }
+            }
+        }
+
+        // 3. Cached external search chain (Google searchText -> Mapbox v6 -> Photon -> Nominatim).
+        final boolean skipGoogleTextSearch = googleAutocompleteEmpty;
         String cacheKey = buildSearchCacheKey(query, effectiveBiasLat, effectiveBiasLng, limit);
-        List<PlaceSuggestionDto> cached = readCachedSearch(cacheKey);
+        List<PlaceSuggestionDto> externalResults = readCachedSearch(cacheKey);
+        if (externalResults == null) {
+            externalResults = coalesce(inflightSearches, cacheKey, () -> {
+                List<PlaceSuggestionDto> cachedInside = readCachedSearch(cacheKey);
+                if (cachedInside != null) {
+                    return cachedInside;
+                }
+                return executeExternalSearchChain(cacheKey, query, effectiveBiasLat, effectiveBiasLng, limit, skipGoogleTextSearch);
+            });
+        }
+
+        return mergeCatalogAndExternal(localMatches, externalResults, limit);
+    }
+
+    public PlaceSuggestionDto getPlaceDetails(String rawPlaceId, String rawSessionToken) {
+        String placeId = rawPlaceId == null ? "" : rawPlaceId.trim();
+        if (!SAFE_PLACE_ID.matcher(placeId).matches() || isSyntheticLocalPlaceId(placeId)) {
+            throw new DomainException(HttpStatus.BAD_REQUEST, "Invalid placeId format");
+        }
+        String sessionToken = validateOptionalSessionToken(rawSessionToken);
+
+        String cacheKey = buildDetailsCacheKey(placeId);
+        PlaceSuggestionDto cached = readCachedDetails(cacheKey);
         if (cached != null) {
             return cached;
         }
 
-        return coalesce(inflightSearches, cacheKey, () -> {
-            List<PlaceSuggestionDto> cachedInside = readCachedSearch(cacheKey);
+        if (googleApiKey.isEmpty()) {
+            throw new DomainException(HttpStatus.SERVICE_UNAVAILABLE, "Place details lookup is not configured");
+        }
+        if (isProviderCoolingDown("google-places")) {
+            throw new DomainException(HttpStatus.SERVICE_UNAVAILABLE, "Place details service is temporarily unavailable");
+        }
+
+        return coalesce(inflightDetails, cacheKey, () -> {
+            PlaceSuggestionDto cachedInside = readCachedDetails(cacheKey);
             if (cachedInside != null) {
                 return cachedInside;
             }
-            return executeSearchChain(cacheKey, query, effectiveBiasLat, effectiveBiasLng, limit);
+            PlaceSuggestionDto resolved = fetchGooglePlaceDetails(placeId, sessionToken);
+            writeCachedDetails(cacheKey, resolved, PLACE_DETAILS_CACHE_TTL);
+            return resolved;
         });
     }
 
     public ReverseGeocodeResponse reverseGeocode(double lat, double lng) {
         validateRequiredCoordinates(lat, lng);
+
+        // Local verified landmark boost (within 120m): instant, zero external API cost.
+        if (catalogRepository != null && isWithinGhana(lat, lng)) {
+            Optional<ReverseGeocodeResponse> localHit =
+                    catalogRepository.findNearestWithinMeters(lat, lng, LOCAL_REVERSE_RADIUS_METERS);
+            if (localHit.isPresent()) {
+                return localHit.get();
+            }
+        }
 
         String cacheKey = buildReverseCacheKey(lat, lng);
         ReverseGeocodeResponse cached = readCachedReverse(cacheKey);
@@ -272,28 +448,30 @@ public class GeoPlacesService {
         });
     }
 
-    private List<PlaceSuggestionDto> executeSearchChain(
+    private List<PlaceSuggestionDto> executeExternalSearchChain(
             String cacheKey,
             String query,
             Double biasLat,
             Double biasLng,
-            int limit
+            int limit,
+            boolean skipGoogleTextSearch
     ) {
         boolean anyProviderSucceeded = false;
         List<PlaceSuggestionDto> results = null;
 
-        if (!mapboxAccessToken.isEmpty() && !isProviderCoolingDown("mapbox")) {
-            List<PlaceSuggestionDto> mb = trySearchMapbox(query, biasLat, biasLng, limit);
-            if (mb != null) {
-                anyProviderSucceeded = true;
-                results = mb;
-            }
-        }
-        if ((results == null || results.isEmpty()) && !googleApiKey.isEmpty() && !isProviderCoolingDown("google-places")) {
+        // Google Places has the highest POI coverage in Ghana; prioritize ahead of Mapbox when configured.
+        if (!skipGoogleTextSearch && !googleApiKey.isEmpty() && !isProviderCoolingDown("google-places")) {
             List<PlaceSuggestionDto> gp = trySearchGooglePlaces(query, biasLat, biasLng, limit);
             if (gp != null) {
                 anyProviderSucceeded = true;
                 results = gp;
+            }
+        }
+        if ((results == null || results.isEmpty()) && !mapboxAccessToken.isEmpty() && !isProviderCoolingDown("mapbox")) {
+            List<PlaceSuggestionDto> mb = trySearchMapbox(query, biasLat, biasLng, limit);
+            if (mb != null) {
+                anyProviderSucceeded = true;
+                results = mb;
             }
         }
         if ((results == null || results.isEmpty()) && !isProviderCoolingDown("photon")) {
@@ -321,11 +499,11 @@ public class GeoPlacesService {
 
     private ReverseGeocodeResponse executeReverseChain(String cacheKey, double lat, double lng) {
         ReverseGeocodeResponse resolved = null;
-        if (!mapboxAccessToken.isEmpty() && !isProviderCoolingDown("mapbox")) {
-            resolved = tryReverseMapbox(lat, lng);
-        }
-        if (resolved == null && !googleApiKey.isEmpty() && !isProviderCoolingDown("google-geocode")) {
+        if (!googleApiKey.isEmpty() && !isProviderCoolingDown("google-geocode")) {
             resolved = tryReverseGoogle(lat, lng);
+        }
+        if (resolved == null && !mapboxAccessToken.isEmpty() && !isProviderCoolingDown("mapbox")) {
+            resolved = tryReverseMapbox(lat, lng);
         }
         if (resolved == null && !isProviderCoolingDown("photon")) {
             resolved = tryReversePhoton(lat, lng);
@@ -348,6 +526,148 @@ public class GeoPlacesService {
                 null,
                 "fallback"
         );
+    }
+
+    private List<PlaceSuggestionDto> tryAutocompleteGooglePlaces(
+            String query,
+            Double biasLat,
+            Double biasLng,
+            int limit,
+            String sessionToken
+    ) {
+        try {
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("input", query);
+            payload.put("sessionToken", sessionToken);
+            payload.put("includedRegionCodes", List.of("GH"));
+            if (biasLat != null && biasLng != null) {
+                payload.put("locationBias", Map.of(
+                        "circle", Map.of(
+                                "center", Map.of("latitude", biasLat, "longitude", biasLng),
+                                "radius", 25_000.0
+                        )
+                ));
+            }
+            URI uri = URI.create(googlePlacesBaseUrl + "/v1/places:autocomplete");
+            String body = executeBoundedPostJson(
+                    googlePlacesClient,
+                    uri,
+                    Map.of(
+                            "X-Goog-Api-Key", googleApiKey,
+                            "X-Goog-FieldMask",
+                            "suggestions.placePrediction.placeId,suggestions.placePrediction.structuredFormat,suggestions.placePrediction.text"
+                    ),
+                    payload
+            );
+            if (body == null || body.isBlank()) {
+                return null;
+            }
+            JsonNode root = objectMapper.readTree(body);
+            JsonNode suggestions = root.path("suggestions");
+            if (suggestions.isMissingNode()) {
+                return List.of();
+            }
+            if (!suggestions.isArray()) {
+                return null;
+            }
+            List<PlaceSuggestionDto> items = new ArrayList<>();
+            for (JsonNode entry : suggestions) {
+                JsonNode prediction = entry.path("placePrediction");
+                String placeId = textOrNull(prediction.path("placeId"));
+                if (placeId == null || !SAFE_PLACE_ID.matcher(placeId).matches()) {
+                    continue;
+                }
+                JsonNode structured = prediction.path("structuredFormat");
+                String mainText = firstNonBlank(
+                        textOrNull(structured.path("mainText").path("text")),
+                        textOrNull(prediction.path("text").path("text"))
+                );
+                if (mainText == null) {
+                    continue;
+                }
+                String secondaryText = firstNonBlank(
+                        textOrNull(structured.path("secondaryText").path("text")),
+                        "Ghana"
+                );
+                items.add(new PlaceSuggestionDto(
+                        placeId,
+                        mainText,
+                        secondaryText,
+                        null,
+                        null,
+                        null,
+                        null,
+                        "google",
+                        true,
+                        null,
+                        null
+                ));
+                if (items.size() >= limit) {
+                    break;
+                }
+            }
+            return items;
+        } catch (RestClientResponseException ex) {
+            recordHttpFailure("google-places", ex.getStatusCode().value());
+            log.warn("Google Places autocomplete failed with HTTP {}", ex.getStatusCode().value());
+            return null;
+        } catch (Exception ex) {
+            recordProviderFailure("google-places", PROVIDER_FAILURE_COOLDOWN_MS);
+            log.warn("Google Places autocomplete failed: {}", ex.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    private PlaceSuggestionDto fetchGooglePlaceDetails(String placeId, String sessionToken) {
+        try {
+            Map<String, String> params = new LinkedHashMap<>();
+            if (sessionToken != null) {
+                params.put("sessionToken", sessionToken);
+            }
+            URI uri = params.isEmpty()
+                    ? URI.create(googlePlacesBaseUrl + "/v1/places/" + percentEncodeQueryComponent(placeId))
+                    : buildEncodedUri(googlePlacesBaseUrl, "/v1/places/" + percentEncodeQueryComponent(placeId), params);
+
+            String body = executeBoundedGet(
+                    googlePlacesClient,
+                    uri,
+                    Map.of(
+                            "X-Goog-Api-Key", googleApiKey,
+                            "X-Goog-FieldMask", "id,displayName,formattedAddress,location"
+                    )
+            );
+            if (body == null || body.isBlank()) {
+                throw new DomainException(HttpStatus.BAD_GATEWAY, "Empty response from place details provider");
+            }
+            JsonNode place = objectMapper.readTree(body);
+            String name = textOrNull(place.path("displayName").path("text"));
+            Double lat = numberOrNull(place.path("location").path("latitude"));
+            Double lng = numberOrNull(place.path("location").path("longitude"));
+            if (!isValidLatLng(lat, lng)) {
+                throw new DomainException(HttpStatus.NOT_FOUND, "Place coordinates could not be resolved");
+            }
+            if (!isWithinGhana(lat, lng)) {
+                throw new DomainException(HttpStatus.BAD_REQUEST, "Selected place is outside Ghana service area");
+            }
+            String resolvedId = firstNonBlank(textOrNull(place.path("id")), placeId);
+            String address = firstNonBlank(textOrNull(place.path("formattedAddress")), "Ghana");
+            String resolvedName = firstNonBlank(name, address.split(",", 2)[0].trim(), address);
+            return new PlaceSuggestionDto(resolvedId, resolvedName, address, lat, lng, null, null, "google", false, null, null);
+        } catch (DomainException ex) {
+            throw ex;
+        } catch (RestClientResponseException ex) {
+            int code = ex.getStatusCode().value();
+            if (code == 404) {
+                throw new DomainException(HttpStatus.NOT_FOUND, "Place not found");
+            }
+            recordHttpFailure("google-places", code);
+            log.warn("Google Place Details failed with HTTP {}", code);
+            throw new DomainException(HttpStatus.BAD_GATEWAY, "Unable to resolve place coordinates right now");
+        } catch (Exception ex) {
+            recordProviderFailure("google-places", PROVIDER_FAILURE_COOLDOWN_MS);
+            log.warn("Google Place Details failed: {}", ex.getClass().getSimpleName());
+            throw new DomainException(HttpStatus.BAD_GATEWAY, "Unable to resolve place coordinates right now");
+        }
     }
 
     private List<PlaceSuggestionDto> trySearchMapbox(String query, Double biasLat, Double biasLng, int limit) {
@@ -921,6 +1241,33 @@ public class GeoPlacesService {
         }
     }
 
+    private PlaceSuggestionDto readCachedDetails(String cacheKey) {
+        if (redisTemplate == null) {
+            return null;
+        }
+        try {
+            String raw = redisTemplate.opsForValue().get(cacheKey);
+            if (raw == null || raw.isBlank()) {
+                return null;
+            }
+            return objectMapper.readValue(raw, PlaceSuggestionDto.class);
+        } catch (Exception ex) {
+            log.debug("Redis geo details cache read skipped: {}", ex.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    private void writeCachedDetails(String cacheKey, PlaceSuggestionDto result, Duration ttl) {
+        if (redisTemplate == null || ttl == null || ttl.isZero() || ttl.isNegative()) {
+            return;
+        }
+        try {
+            redisTemplate.opsForValue().set(cacheKey, objectMapper.writeValueAsString(result), ttl);
+        } catch (Exception ex) {
+            log.debug("Redis geo details cache write skipped: {}", ex.getClass().getSimpleName());
+        }
+    }
+
     private ReverseGeocodeResponse readCachedReverse(String cacheKey) {
         if (redisTemplate == null) {
             return null;
@@ -962,8 +1309,6 @@ public class GeoPlacesService {
     }
 
     private static String percentEncodeQueryComponent(String value) {
-        // URLEncoder encodes &, =, #, %, {, }, +, and UTF-8 bytes; convert space '+' to '%20'
-        // so '+' in the input remains '%2B' and never gets decoded as space upstream.
         return URLEncoder.encode(value == null ? "" : value, StandardCharsets.UTF_8)
                 .replace("+", "%20");
     }
@@ -974,6 +1319,10 @@ public class GeoPlacesService {
                 ? formatCoord(biasLat, 2) + "," + formatCoord(biasLng, 2)
                 : "gh";
         return "geo:places:search:v2:" + queryHash + ":" + biasPart + ":" + limit;
+    }
+
+    private static String buildDetailsCacheKey(String placeId) {
+        return "geo:places:details:v1:" + sha256Hex(placeId);
     }
 
     private static String buildReverseCacheKey(double lat, double lng) {
@@ -1003,18 +1352,58 @@ public class GeoPlacesService {
         }
     }
 
+    private static List<PlaceSuggestionDto> mergeCatalogAndExternal(
+            List<PlaceSuggestionDto> local,
+            List<PlaceSuggestionDto> external,
+            int limit
+    ) {
+        if (local == null || local.isEmpty()) {
+            return external == null ? List.of() : deduplicate(external, limit);
+        }
+        if (external == null || external.isEmpty()) {
+            return deduplicate(local, limit);
+        }
+        int primaryLocalCap = Math.min(3, limit);
+        List<PlaceSuggestionDto> combined = new ArrayList<>(local.size() + external.size());
+        for (int i = 0; i < Math.min(primaryLocalCap, local.size()); i++) {
+            combined.add(local.get(i));
+        }
+        combined.addAll(external);
+        for (int i = primaryLocalCap; i < local.size(); i++) {
+            combined.add(local.get(i));
+        }
+        return deduplicate(combined, limit);
+    }
+
     private static List<PlaceSuggestionDto> deduplicate(List<PlaceSuggestionDto> candidates, int limit) {
         List<PlaceSuggestionDto> deduped = new ArrayList<>();
-        Set<String> seen = new LinkedHashSet<>();
+        Set<String> seenKeys = new LinkedHashSet<>();
+        Set<String> seenNames = new LinkedHashSet<>();
         for (PlaceSuggestionDto item : candidates) {
-            String key = item.name().toLowerCase(Locale.ROOT).trim()
-                    + "|" + formatCoord(item.lat(), 3)
-                    + "|" + formatCoord(item.lng(), 3);
-            if (seen.add(key)) {
-                deduped.add(item);
-                if (deduped.size() >= limit) {
-                    break;
+            String normalizedName = item.name().toLowerCase(Locale.ROOT).trim();
+            if (item.lat() != null && item.lng() != null) {
+                String coordKey = normalizedName
+                        + "|" + formatCoord(item.lat(), 3)
+                        + "|" + formatCoord(item.lng(), 3);
+                if (!seenKeys.add(coordKey)) {
+                    continue;
                 }
+                // Avoid returning an external copy of an identical local DIGIYAC place name in the same city.
+                if (!"digiyac".equals(item.provider()) && seenNames.contains(normalizedName)) {
+                    continue;
+                }
+                if ("digiyac".equals(item.provider())) {
+                    seenNames.add(normalizedName);
+                }
+            } else {
+                String idKey = "id:" + item.id();
+                if (!seenKeys.add(idKey) || seenNames.contains(normalizedName)) {
+                    continue;
+                }
+            }
+            deduped.add(item);
+            if (deduped.size() >= limit) {
+                break;
             }
         }
         return deduped;
@@ -1069,6 +1458,27 @@ public class GeoPlacesService {
             }
         }
         return parts.isEmpty() ? "Ghana" : String.join(", ", parts);
+    }
+
+    private static boolean isSyntheticLocalPlaceId(String placeId) {
+        String lower = placeId.toLowerCase(Locale.ROOT);
+        return lower.startsWith("dgy-")
+                || lower.startsWith("osm-")
+                || lower.startsWith("mb-")
+                || lower.startsWith("nom-")
+                || lower.startsWith("ph-")
+                || lower.startsWith("coord-");
+    }
+
+    private static String validateOptionalSessionToken(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (!SAFE_SESSION_TOKEN.matcher(trimmed).matches()) {
+            throw new DomainException(HttpStatus.BAD_REQUEST, "Invalid sessionToken format");
+        }
+        return trimmed;
     }
 
     private static boolean validateOptionalCoordinates(Double lat, Double lng) {

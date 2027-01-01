@@ -3,6 +3,7 @@ package com.digiyac.core.geo;
 import com.digiyac.core.common.DomainException;
 import com.digiyac.core.geo.dto.PlaceSuggestionDto;
 import com.digiyac.core.geo.dto.ReverseGeocodeResponse;
+import com.digiyac.core.geo.repository.GeoPlaceCatalogRepository;
 import com.digiyac.core.geo.service.GeoPlacesService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
@@ -22,6 +23,7 @@ import java.time.ZoneOffset;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -287,6 +289,141 @@ class GeoPlacesServiceTest {
                 "https://photon.komoot.io", "https://nominatim.openstreetmap.org",
                 "\r\n", Duration.ofMinutes(30), Duration.ofMinutes(60), fixedClock
         )).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void usesGoogleAutocompleteWithSessionTokenAndCachesPlaceDetailsInRedis() {
+        RestClient.Builder gpBuilder = RestClient.builder();
+        MockRestServiceServer gpServer = MockRestServiceServer.bindTo(gpBuilder).build();
+
+        String autocompleteJson = """
+                {
+                  "suggestions": [
+                    {
+                      "placePrediction": {
+                        "placeId": "ChIJN1t_tDeuEmsRUsoyG83frY4",
+                        "structuredFormat": {
+                          "mainText": { "text": "Papaye Fast Food Osu" },
+                          "secondaryText": { "text": "Oxford St, Osu, Accra, Ghana" }
+                        }
+                      }
+                    }
+                  ]
+                }
+                """;
+        gpServer.expect(requestTo("https://places.googleapis.com/v1/places:autocomplete"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(header("X-Goog-Api-Key", "google-key"))
+                .andRespond(withSuccess(autocompleteJson, MediaType.APPLICATION_JSON));
+
+        String detailsJson = """
+                {
+                  "id": "ChIJN1t_tDeuEmsRUsoyG83frY4",
+                  "displayName": { "text": "Papaye Fast Food Osu" },
+                  "formattedAddress": "Oxford St, Osu, Accra, Ghana",
+                  "location": { "latitude": 5.5572, "longitude": -0.1816 }
+                }
+                """;
+        gpServer.expect(requestTo("https://places.googleapis.com/v1/places/ChIJN1t_tDeuEmsRUsoyG83frY4?sessionToken=sess-token-1234"))
+                .andExpect(method(HttpMethod.GET))
+                .andExpect(header("X-Goog-Api-Key", "google-key"))
+                .andRespond(withSuccess(detailsJson, MediaType.APPLICATION_JSON));
+
+        Map<String, String> redisStore = new HashMap<>();
+        GeoPlacesService service = createService(
+                RestClient.builder().build(),
+                gpBuilder.build(),
+                RestClient.builder().build(),
+                RestClient.builder().build(),
+                RestClient.builder().build(),
+                inMemoryRedis(redisStore), "", "google-key"
+        );
+
+        List<PlaceSuggestionDto> predictions = service.searchPlaces("Papaye", 5.56, -0.18, 6, "sess-token-1234");
+        assertThat(predictions).hasSize(1);
+        assertThat(predictions.getFirst().needsDetails()).isTrue();
+        assertThat(predictions.getFirst().lat()).isNull();
+        assertThat(predictions.getFirst().id()).isEqualTo("ChIJN1t_tDeuEmsRUsoyG83frY4");
+        // Autocomplete session response must NOT be written into shared cross-user Redis search cache
+        assertThat(redisStore).isEmpty();
+
+        PlaceSuggestionDto resolved = service.getPlaceDetails("ChIJN1t_tDeuEmsRUsoyG83frY4", "sess-token-1234");
+        assertThat(resolved.needsDetails()).isFalse();
+        assertThat(resolved.lat()).isEqualTo(5.5572);
+        assertThat(resolved.lng()).isEqualTo(-0.1816);
+
+        // Second lookup for same placeId served from 24h Redis details cache (zero extra Google calls)
+        PlaceSuggestionDto cached = service.getPlaceDetails("ChIJN1t_tDeuEmsRUsoyG83frY4", "another-session-5678");
+        assertThat(cached.name()).isEqualTo("Papaye Fast Food Osu");
+        assertThat(redisStore.keySet().iterator().next()).startsWith("geo:places:details:v1:");
+
+        // Malformed or synthetic local placeId / sessionToken rejected with 400
+        assertThatThrownBy(() -> service.getPlaceDetails("../evil", null))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.BAD_REQUEST));
+        assertThatThrownBy(() -> service.getPlaceDetails("dgy-12345678", null))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.BAD_REQUEST));
+        assertThatThrownBy(() -> service.searchPlaces("Osu", null, null, 5, "bad token!"))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.BAD_REQUEST));
+
+        gpServer.verify();
+    }
+
+    @Test
+    void mergesDigiyacCatalogFirstShortCircuitsDigitalAddressAndBoostsLocalReverse() {
+        GeoPlaceCatalogRepository catalog = mock(GeoPlaceCatalogRepository.class);
+        PlaceSuggestionDto catalogMall = new PlaceSuggestionDto(
+                "dgy-1", "Accra Mall", "Tetteh Quarshie, Accra, Greater Accra, GA-211-3608, Ghana",
+                5.6221, -0.1731, "Accra", "Greater Accra", "digiyac", false, "MALL", "GA-211-3608"
+        );
+        when(catalog.searchCatalog("GA-211-3608", null, null, 6)).thenReturn(List.of(catalogMall));
+        when(catalog.findNearestWithinMeters(5.6221, -0.1731, 120.0)).thenReturn(Optional.of(
+                new ReverseGeocodeResponse("Accra Mall", "Tetteh Quarshie, Accra, Ghana",
+                        5.6221, -0.1731, "Accra", "Greater Accra", "digiyac")
+        ));
+
+        RestClient.Builder photonBuilder = RestClient.builder();
+        MockRestServiceServer photonServer = MockRestServiceServer.bindTo(photonBuilder).build();
+
+        GeoPlacesService service = new GeoPlacesService(
+                RestClient.builder().build(),
+                RestClient.builder().build(),
+                RestClient.builder().build(),
+                photonBuilder.build(),
+                RestClient.builder().build(),
+                catalog,
+                null,
+                objectMapper,
+                "", "https://api.mapbox.com",
+                "", "https://places.googleapis.com", "https://maps.googleapis.com",
+                "https://photon.komoot.io",
+                "https://nominatim.openstreetmap.org",
+                "DIGIYAC-Test/1.0",
+                Duration.ofMinutes(30),
+                Duration.ofMinutes(60),
+                fixedClock
+        );
+
+        // Exact GhanaPostGPS match in DIGIYAC catalog short-circuits with zero external HTTP calls
+        List<PlaceSuggestionDto> digitalHits = service.searchPlaces("GA-211-3608", null, null, 6);
+        assertThat(digitalHits).hasSize(1);
+        assertThat(digitalHits.getFirst().provider()).isEqualTo("digiyac");
+        assertThat(digitalHits.getFirst().digitalAddress()).isEqualTo("GA-211-3608");
+
+        // Local 120m reverse geocode boost resolves from catalog with zero external HTTP calls
+        ReverseGeocodeResponse rev = service.reverseGeocode(5.6221, -0.1731);
+        assertThat(rev.provider()).isEqualTo("digiyac");
+        assertThat(rev.name()).isEqualTo("Accra Mall");
+
+        // Pasted GPS coordinates resolve directly via reverse geocode
+        List<PlaceSuggestionDto> coordHits = service.searchPlaces("5.6221, -0.1731", null, null, 6);
+        assertThat(coordHits).hasSize(1);
+        assertThat(coordHits.getFirst().category()).isEqualTo("COORDINATES");
+        assertThat(coordHits.getFirst().name()).isEqualTo("Accra Mall");
+
+        photonServer.verify();
     }
 
     private GeoPlacesService createService(

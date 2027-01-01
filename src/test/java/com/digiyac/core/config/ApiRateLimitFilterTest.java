@@ -164,7 +164,7 @@ class ApiRateLimitFilterTest {
         filter.doFilter(blockedVerifyReq, blockedVerifyRes, new MockFilterChain());
         assertThat(blockedVerifyRes.getStatus()).isEqualTo(429);
 
-        // Geo places search & reverse share a 60/min IP bucket
+        // Geo places search, details, and reverse share a 60/min IP bucket
         for (int i = 0; i < 60; i++) {
             MockHttpServletRequest geoReq = new MockHttpServletRequest("GET", "/api/v1/geo/places/search");
             geoReq.setRemoteAddr("10.0.0.9");
@@ -177,5 +177,11 @@ class ApiRateLimitFilterTest {
         MockHttpServletResponse blockedGeoRes = new MockHttpServletResponse();
         filter.doFilter(blockedGeoReq, blockedGeoRes, new MockFilterChain());
         assertThat(blockedGeoRes.getStatus()).isEqualTo(429);
+
+        MockHttpServletRequest blockedDetailsReq = new MockHttpServletRequest("GET", "/api/v1/geo/places/details");
+        blockedDetailsReq.setRemoteAddr("10.0.0.9");
+        MockHttpServletResponse blockedDetailsRes = new MockHttpServletResponse();
+        filter.doFilter(blockedDetailsReq, blockedDetailsRes, new MockFilterChain());
+        assertThat(blockedDetailsRes.getStatus()).isEqualTo(429);
     }
 }

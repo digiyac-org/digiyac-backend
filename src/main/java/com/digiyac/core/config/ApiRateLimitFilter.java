@@ -168,7 +168,9 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
             return new RateRule("track", TRACK_LIMIT);
         }
         if (HttpMethod.GET.matches(method)
-                && ("/api/v1/geo/places/search".equals(path) || "/api/v1/geo/places/reverse".equals(path))) {
+                && ("/api/v1/geo/places/search".equals(path)
+                        || "/api/v1/geo/places/details".equals(path)
+                        || "/api/v1/geo/places/reverse".equals(path))) {
             return new RateRule("geo-places-ip", GEO_PLACES_IP_LIMIT);
         }
         if (HttpMethod.POST.matches(method) && "/api/v1/payments/webhooks/paystack".equals(path)) {

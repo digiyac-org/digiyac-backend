@@ -57,7 +57,11 @@ public class SecurityConfig {
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(HttpMethod.GET, "/api/v1/campuses", "/api/v1/campuses/**").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/v1/corridor/trips").permitAll()
-                        .requestMatchers(HttpMethod.GET, "/api/v1/geo/places/search", "/api/v1/geo/places/reverse").permitAll()
+                        .requestMatchers(HttpMethod.GET,
+                                "/api/v1/geo/places/search",
+                                "/api/v1/geo/places/details",
+                                "/api/v1/geo/places/reverse"
+                        ).permitAll()
                         .requestMatchers(HttpMethod.POST,
                                 "/api/v1/auth/register",
                                 "/api/v1/auth/login",
