@@ -12,6 +12,7 @@ import com.digiyac.core.delivery.dto.CreateDeliveryOrderRequest;
 import com.digiyac.core.delivery.dto.DeliveryOrderResponse;
 import com.digiyac.core.delivery.dto.DisputeOrderRequest;
 import com.digiyac.core.delivery.dto.GeoLocationRequest;
+import com.digiyac.core.delivery.dto.LiveCourierLocationView;
 import com.digiyac.core.delivery.dto.OrderCreatedResponse;
 import com.digiyac.core.delivery.dto.PublicTrackingResponse;
 import com.digiyac.core.delivery.entity.DeliveryOrderEntity;
@@ -20,6 +21,8 @@ import com.digiyac.core.delivery.event.OrderCancelledEvent;
 import com.digiyac.core.delivery.event.OrderDeliveredEvent;
 import com.digiyac.core.delivery.event.OrderDisputedEvent;
 import com.digiyac.core.delivery.event.OrderReadyForDispatchEvent;
+import com.digiyac.core.delivery.event.OrderTrackingStateChangedEvent;
+import com.digiyac.core.delivery.port.ActiveRunnerOrderView;
 import com.digiyac.core.delivery.port.DeliveryChatOrderView;
 import com.digiyac.core.delivery.port.DeliveryChatPort;
 import com.digiyac.core.delivery.port.DeliveryDispatchPort;
@@ -28,9 +31,14 @@ import com.digiyac.core.delivery.port.DeliverySettlementPort;
 import com.digiyac.core.delivery.port.FeeQuote;
 import com.digiyac.core.delivery.port.OpenDispatchOrderView;
 import com.digiyac.core.delivery.repository.DeliveryOrderRepository;
+import com.digiyac.core.geo.CourierTelemetry;
+import com.digiyac.core.geo.CourierTelemetryPort;
+import com.digiyac.core.geo.EtaCalculator;
+import com.digiyac.core.geo.RunnerPresencePort;
 import com.digiyac.core.identity.AuthenticatedUser;
 import com.digiyac.core.identity.IdentityFacade;
 import com.digiyac.core.identity.UserRole;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
@@ -52,12 +60,19 @@ import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 @Service
 @Transactional(readOnly = true)
 public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
 
     static final double ARRIVAL_GEOFENCE_METERS = 50.0;
+    private static final long DEFAULT_TELEMETRY_MAX_AGE_SECONDS = 90L;
+    private static final List<OrderStatus> ACTIVE_TRACKING_STATUSES = List.of(
+            OrderStatus.ASSIGNED,
+            OrderStatus.ARRIVED_PICKUP,
+            OrderStatus.IN_TRANSIT
+    );
     private static final String TRACKING_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
     private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -67,10 +82,13 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
     private final DeliverySettlementPort settlementPort;
     private final PasswordEncoder passwordEncoder;
     private final ApplicationEventPublisher eventPublisher;
+    private final Supplier<CourierTelemetryPort> courierTelemetryPortSupplier;
+    private final Supplier<RunnerPresencePort> runnerPresencePortSupplier;
     private final TransactionTemplate requiresNewTransactionTemplate;
     private final boolean sandboxCheckoutEnabled;
     private final long searchTimeoutMinutes;
     private final long paymentTimeoutMinutes;
+    private final long telemetryMaxAgeSeconds;
     private final Clock clock;
 
     public DeliveryService(
@@ -88,10 +106,13 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
                 settlementPort,
                 passwordEncoder,
                 eventPublisher,
+                () -> null,
+                () -> null,
                 null,
                 false,
                 10L,
                 30L,
+                DEFAULT_TELEMETRY_MAX_AGE_SECONDS,
                 Clock.systemUTC()
         );
     }
@@ -104,10 +125,13 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
             DeliverySettlementPort settlementPort,
             PasswordEncoder passwordEncoder,
             ApplicationEventPublisher eventPublisher,
+            ObjectProvider<CourierTelemetryPort> courierTelemetryPortProvider,
+            ObjectProvider<RunnerPresencePort> runnerPresencePortProvider,
             PlatformTransactionManager transactionManager,
             @Value("${digiyac.payments.sandbox-checkout-enabled:false}") boolean sandboxCheckoutEnabled,
             @Value("${digiyac.dispatch.search-timeout-minutes:10}") long searchTimeoutMinutes,
-            @Value("${digiyac.dispatch.payment-timeout-minutes:30}") long paymentTimeoutMinutes
+            @Value("${digiyac.dispatch.payment-timeout-minutes:30}") long paymentTimeoutMinutes,
+            @Value("${digiyac.dispatch.telemetry-ttl-seconds:90}") long telemetryMaxAgeSeconds
     ) {
         this(
                 orderRepository,
@@ -116,10 +140,13 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
                 settlementPort,
                 passwordEncoder,
                 eventPublisher,
+                () -> courierTelemetryPortProvider != null ? courierTelemetryPortProvider.getIfAvailable() : null,
+                () -> runnerPresencePortProvider != null ? runnerPresencePortProvider.getIfAvailable() : null,
                 requiresNewTemplate(transactionManager),
                 sandboxCheckoutEnabled,
                 searchTimeoutMinutes,
                 paymentTimeoutMinutes,
+                telemetryMaxAgeSeconds,
                 Clock.systemUTC()
         );
     }
@@ -143,10 +170,71 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
                 settlementPort,
                 passwordEncoder,
                 eventPublisher,
+                () -> null,
+                () -> null,
                 null,
                 sandboxCheckoutEnabled,
                 searchTimeoutMinutes,
                 paymentTimeoutMinutes,
+                DEFAULT_TELEMETRY_MAX_AGE_SECONDS,
+                clock
+        );
+    }
+
+    public DeliveryService(
+            DeliveryOrderRepository orderRepository,
+            IdentityFacade identityFacade,
+            DeliveryPricingPort pricingPort,
+            DeliverySettlementPort settlementPort,
+            PasswordEncoder passwordEncoder,
+            ApplicationEventPublisher eventPublisher,
+            CourierTelemetryPort courierTelemetryPort,
+            Clock clock
+    ) {
+        this(
+                orderRepository,
+                identityFacade,
+                pricingPort,
+                settlementPort,
+                passwordEncoder,
+                eventPublisher,
+                () -> courierTelemetryPort,
+                () -> null,
+                null,
+                false,
+                10L,
+                30L,
+                DEFAULT_TELEMETRY_MAX_AGE_SECONDS,
+                clock
+        );
+    }
+
+    public DeliveryService(
+            DeliveryOrderRepository orderRepository,
+            IdentityFacade identityFacade,
+            DeliveryPricingPort pricingPort,
+            DeliverySettlementPort settlementPort,
+            PasswordEncoder passwordEncoder,
+            ApplicationEventPublisher eventPublisher,
+            CourierTelemetryPort courierTelemetryPort,
+            RunnerPresencePort runnerPresencePort,
+            long telemetryMaxAgeSeconds,
+            Clock clock
+    ) {
+        this(
+                orderRepository,
+                identityFacade,
+                pricingPort,
+                settlementPort,
+                passwordEncoder,
+                eventPublisher,
+                () -> courierTelemetryPort,
+                () -> runnerPresencePort,
+                null,
+                false,
+                10L,
+                30L,
+                telemetryMaxAgeSeconds,
                 clock
         );
     }
@@ -158,10 +246,13 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
             DeliverySettlementPort settlementPort,
             PasswordEncoder passwordEncoder,
             ApplicationEventPublisher eventPublisher,
+            Supplier<CourierTelemetryPort> courierTelemetryPortSupplier,
+            Supplier<RunnerPresencePort> runnerPresencePortSupplier,
             TransactionTemplate requiresNewTransactionTemplate,
             boolean sandboxCheckoutEnabled,
             long searchTimeoutMinutes,
             long paymentTimeoutMinutes,
+            long telemetryMaxAgeSeconds,
             Clock clock
     ) {
         this.orderRepository = orderRepository;
@@ -170,10 +261,13 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
         this.settlementPort = settlementPort;
         this.passwordEncoder = passwordEncoder;
         this.eventPublisher = eventPublisher;
+        this.courierTelemetryPortSupplier = courierTelemetryPortSupplier;
+        this.runnerPresencePortSupplier = runnerPresencePortSupplier;
         this.requiresNewTransactionTemplate = requiresNewTransactionTemplate;
         this.sandboxCheckoutEnabled = sandboxCheckoutEnabled;
         this.searchTimeoutMinutes = Math.max(1L, searchTimeoutMinutes);
         this.paymentTimeoutMinutes = Math.max(1L, paymentTimeoutMinutes);
+        this.telemetryMaxAgeSeconds = Math.max(15L, telemetryMaxAgeSeconds);
         this.clock = clock;
     }
 
@@ -362,6 +456,7 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
         order.assignRunner(runnerId);
         DeliveryOrderEntity saved = orderRepository.save(order);
         eventPublisher.publishEvent(new OrderAssignedEvent(saved.getId(), saved.getTrackingCode(), runnerId));
+        publishTrackingStateChangedIfTracked(saved);
         return DeliveryOrderResponse.from(saved);
     }
 
@@ -370,7 +465,9 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
         DeliveryOrderEntity order = requireAssignedRunnerOrder(orderId, runnerId);
         ensureWithinGeofence(location, order.getPickupLat(), order.getPickupLng(), "pickup landmark");
         order.markArrivedAtPickup();
-        return DeliveryOrderResponse.from(orderRepository.save(order));
+        DeliveryOrderEntity saved = orderRepository.save(order);
+        publishTrackingStateChangedIfTracked(saved);
+        return DeliveryOrderResponse.from(saved);
     }
 
     @Transactional(noRollbackFor = {IllegalArgumentException.class, DomainException.class})
@@ -387,7 +484,9 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
             throw new IllegalArgumentException("Invalid pickup code");
         }
         order.markPickedUp(validatedPhotoUrl);
-        return DeliveryOrderResponse.from(orderRepository.save(order));
+        DeliveryOrderEntity saved = orderRepository.save(order);
+        publishTrackingStateChangedIfTracked(saved);
+        return DeliveryOrderResponse.from(saved);
     }
 
     @Transactional
@@ -395,7 +494,9 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
         DeliveryOrderEntity order = requireAssignedRunnerOrder(orderId, runnerId);
         ensureWithinGeofence(location, order.getDropoffLat(), order.getDropoffLng(), "drop-off landmark");
         order.markArrivedAtDropoff();
-        return DeliveryOrderResponse.from(orderRepository.save(order));
+        DeliveryOrderEntity saved = orderRepository.save(order);
+        publishTrackingStateChangedIfTracked(saved);
+        return DeliveryOrderResponse.from(saved);
     }
 
     @Transactional(noRollbackFor = {IllegalArgumentException.class, DomainException.class})
@@ -425,6 +526,7 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
 
         eventPublisher.publishEvent(new OrderDeliveredEvent(
                 saved.getId(), saved.getTrackingCode(), runnerId, saved.getPaymentMode()));
+        publishTrackingStateChangedIfTracked(saved);
         return DeliveryOrderResponse.from(saved);
     }
 
@@ -436,6 +538,7 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
         DeliveryOrderEntity saved = orderRepository.save(order);
         eventPublisher.publishEvent(new OrderDisputedEvent(
                 saved.getId(), saved.getTrackingCode(), actor.userId(), request.reason().trim()));
+        publishTrackingStateChangedIfTracked(saved);
         return DeliveryOrderResponse.from(saved);
     }
 
@@ -457,6 +560,7 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
         }
         DeliveryOrderEntity saved = orderRepository.save(order);
         eventPublisher.publishEvent(new OrderCancelledEvent(saved.getId()));
+        publishTrackingStateChangedIfTracked(saved);
         return DeliveryOrderResponse.from(saved);
     }
 
@@ -469,7 +573,51 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
     public PublicTrackingResponse trackByCode(String trackingCode) {
         DeliveryOrderEntity order = orderRepository.findByTrackingCode(trackingCode.trim().toUpperCase(Locale.ROOT))
                 .orElseThrow(() -> DomainException.notFound("Tracking code not found"));
-        return PublicTrackingResponse.from(order);
+        LiveCourierLocationView liveCourier = resolveLiveCourierLocation(order);
+        return PublicTrackingResponse.from(order, liveCourier);
+    }
+
+    private LiveCourierLocationView resolveLiveCourierLocation(DeliveryOrderEntity order) {
+        ActiveRunnerOrderView view = toActiveRunnerOrderView(order);
+        if (!view.isLiveTrackingActive()) {
+            return null;
+        }
+        RunnerPresencePort presencePort = runnerPresencePortSupplier.get();
+        if (presencePort != null) {
+            try {
+                if (!presencePort.isOnline(order.getRunnerId())) {
+                    return null;
+                }
+            } catch (RuntimeException ex) {
+                return null;
+            }
+        }
+        CourierTelemetryPort telemetryPort = courierTelemetryPortSupplier.get();
+        if (telemetryPort == null) {
+            return null;
+        }
+        Optional<CourierTelemetry> telemetryOpt = telemetryPort.findLatestTelemetry(order.getRunnerId());
+        if (telemetryOpt.isEmpty()) {
+            return null;
+        }
+        CourierTelemetry telemetry = telemetryOpt.get();
+        Instant now = clock.instant();
+        if (telemetry.updatedAt() == null
+                || telemetry.updatedAt().isBefore(now.minusSeconds(telemetryMaxAgeSeconds))) {
+            return null;
+        }
+        EtaCalculator.EtaEstimate estimate = view.estimateEta(telemetry, now);
+        return new LiveCourierLocationView(
+                telemetry.lat(),
+                telemetry.lng(),
+                telemetry.headingDegrees(),
+                telemetry.speedMps(),
+                estimate.distanceRemainingMeters(),
+                estimate.etaMinutes(),
+                estimate.estimatedArrivalAt(),
+                estimate.leg(),
+                telemetry.updatedAt()
+        );
     }
 
     public List<DeliveryOrderResponse> myOrders(UUID requesterId) {
@@ -534,6 +682,54 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
                 .stream()
                 .map(DeliveryService::toOpenDispatchView)
                 .toList();
+    }
+
+    @Override
+    public List<ActiveRunnerOrderView> findActiveOrdersForRunner(UUID runnerId) {
+        if (runnerId == null) {
+            return List.of();
+        }
+        return orderRepository.findByRunnerIdAndFulfillmentModeAndStatusInOrderByCreatedAtDesc(
+                        runnerId, FulfillmentMode.ON_DEMAND, ACTIVE_TRACKING_STATUSES)
+                .stream()
+                .map(DeliveryService::toActiveRunnerOrderView)
+                .toList();
+    }
+
+    private static ActiveRunnerOrderView toActiveRunnerOrderView(DeliveryOrderEntity order) {
+        return new ActiveRunnerOrderView(
+                order.getId(),
+                order.getTrackingCode(),
+                order.getRequesterId(),
+                order.getRunnerId(),
+                order.getFulfillmentMode(),
+                order.getStatus(),
+                order.getPickupLat(),
+                order.getPickupLng(),
+                order.getDropoffLat(),
+                order.getDropoffLng(),
+                order.getArrivedDropoffAt()
+        );
+    }
+
+    private void publishTrackingStateChangedIfTracked(DeliveryOrderEntity order) {
+        if (order.getFulfillmentMode() != FulfillmentMode.ON_DEMAND || order.getRunnerId() == null) {
+            return;
+        }
+        eventPublisher.publishEvent(new OrderTrackingStateChangedEvent(
+                order.getId(),
+                order.getTrackingCode(),
+                order.getRequesterId(),
+                order.getRunnerId(),
+                order.getFulfillmentMode(),
+                order.getStatus(),
+                order.getPickupLat(),
+                order.getPickupLng(),
+                order.getDropoffLat(),
+                order.getDropoffLng(),
+                order.getArrivedDropoffAt(),
+                order.getVersion()
+        ));
     }
 
     @Override

@@ -44,9 +44,11 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
     private static final String BEARER_PREFIX = "Bearer ";
     private static final String ALLOWED_OFFERS_DESTINATION = "/user/queue/offers";
     private static final String ALLOWED_CHAT_QUEUE_DESTINATION = "/user/queue/chat";
+    private static final String ALLOWED_TRACKING_QUEUE_DESTINATION = "/user/queue/tracking";
     private static final String ALLOWED_ERRORS_QUEUE_DESTINATION = "/user/queue/errors";
-    private static final String TOPIC_ORDER_CHAT_PREFIX = "/topic/orders/";
+    private static final String TOPIC_ORDER_PREFIX = "/topic/orders/";
     private static final String TOPIC_ORDER_CHAT_SUFFIX = "/chat";
+    private static final String TOPIC_ORDER_TRACKING_SUFFIX = "/tracking";
 
     static final int STOMP_SEND_LIMIT_PER_MINUTE = 30;
     private static final long RATE_LIMIT_WINDOW_MILLIS = 60_000L;
@@ -242,29 +244,39 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
     private boolean isAllowedSubscription(String destination, UserSummary activeUser) {
         if (ALLOWED_OFFERS_DESTINATION.equals(destination)
                 || ALLOWED_CHAT_QUEUE_DESTINATION.equals(destination)
+                || ALLOWED_TRACKING_QUEUE_DESTINATION.equals(destination)
                 || ALLOWED_ERRORS_QUEUE_DESTINATION.equals(destination)) {
             return true;
         }
-        if (destination != null
-                && destination.startsWith(TOPIC_ORDER_CHAT_PREFIX)
-                && destination.endsWith(TOPIC_ORDER_CHAT_SUFFIX)) {
-            String rawId = destination.substring(
-                    TOPIC_ORDER_CHAT_PREFIX.length(),
-                    destination.length() - TOPIC_ORDER_CHAT_SUFFIX.length()
-            );
-            try {
-                UUID orderId = UUID.fromString(rawId);
-                if (!orderId.toString().equals(rawId)) {
-                    return false;
-                }
-                OrderChatSubscriptionAuthorizer authorizer = orderChatAuthorizerSupplier.get();
-                return authorizer != null
-                        && authorizer.canAccessOrderChat(activeUser.id(), activeUser.role(), orderId);
-            } catch (IllegalArgumentException ex) {
+        return isAllowedOrderTopic(destination, TOPIC_ORDER_CHAT_SUFFIX, activeUser)
+                || isAllowedOrderTopic(destination, TOPIC_ORDER_TRACKING_SUFFIX, activeUser);
+    }
+
+    private boolean isAllowedOrderTopic(String destination, String suffix, UserSummary activeUser) {
+        if (destination == null
+                || !destination.startsWith(TOPIC_ORDER_PREFIX)
+                || !destination.endsWith(suffix)) {
+            return false;
+        }
+        String rawId = destination.substring(
+                TOPIC_ORDER_PREFIX.length(),
+                destination.length() - suffix.length()
+        );
+        try {
+            UUID orderId = UUID.fromString(rawId);
+            if (!orderId.toString().equals(rawId)) {
                 return false;
             }
+            OrderChatSubscriptionAuthorizer authorizer = orderChatAuthorizerSupplier.get();
+            if (authorizer == null) {
+                return false;
+            }
+            return TOPIC_ORDER_TRACKING_SUFFIX.equals(suffix)
+                    ? authorizer.canAccessOrderTracking(activeUser.id(), activeUser.role(), orderId)
+                    : authorizer.canAccessOrderChat(activeUser.id(), activeUser.role(), orderId);
+        } catch (IllegalArgumentException ex) {
+            return false;
         }
-        return false;
     }
 
     private UserSummary verifyActivePrincipalSession(Principal principal, UUID userId) {

@@ -53,6 +53,14 @@ public class DispatchController {
         return ApiResponse.ok("Heartbeat recorded", dispatchService.heartbeat(currentUser.userId(), request));
     }
 
+    @PostMapping("/telemetry")
+    public ApiResponse<RunnerPresenceResponse> recordTelemetry(
+            @AuthenticationPrincipal AuthenticatedUser currentUser,
+            @Valid @RequestBody RunnerPresenceRequest request
+    ) {
+        return ApiResponse.ok("Telemetry recorded", dispatchService.recordTelemetry(currentUser.userId(), request));
+    }
+
     @PostMapping("/presence/offline")
     public ApiResponse<RunnerPresenceResponse> goOffline(
             @AuthenticationPrincipal AuthenticatedUser currentUser,

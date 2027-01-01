@@ -34,7 +34,10 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
     private static final int AUTH_LOGOUT_IP_LIMIT = 60;
     private static final int PASSWORD_RESET_REQUEST_IP_LIMIT = 20;
     private static final int PASSWORD_RESET_CONFIRM_IP_LIMIT = 20;
-    private static final int TRACK_LIMIT = 30;
+    // Supports 5s live tracking polls across shared campus Wi-Fi NATs while curbing scraping.
+    private static final int TRACK_LIMIT = 60;
+    // NAT-safe IP burst ceiling for courier GPS telemetry and presence updates (per-runner 30/min in DispatchService).
+    private static final int DISPATCH_TELEMETRY_IP_LIMIT = 240;
     private static final int WEBHOOK_LIMIT = 120;
     private static final int PAYMENTS_LIMIT = 15;
     // NAT-safe IP burst ceiling; per-user 20 msg/min limit is enforced in OrderChatService.
@@ -163,6 +166,12 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
         }
         if (HttpMethod.POST.matches(method) && ORDER_CHAT_PATH.matcher(path).matches()) {
             return new RateRule("order-chat-ip", ORDER_CHAT_IP_BURST_LIMIT);
+        }
+        if (HttpMethod.POST.matches(method)
+                && ("/api/v1/dispatch/telemetry".equals(path)
+                        || (path.startsWith("/api/v1/dispatch/presence/")
+                                && !"/api/v1/dispatch/presence/offline".equals(path)))) {
+            return new RateRule("dispatch-telemetry-ip", DISPATCH_TELEMETRY_IP_LIMIT);
         }
         return null;
     }

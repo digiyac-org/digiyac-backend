@@ -1,15 +1,23 @@
 package com.digiyac.core.dispatch;
 
+import com.digiyac.core.common.DomainException;
+import com.digiyac.core.delivery.FulfillmentMode;
+import com.digiyac.core.delivery.OrderStatus;
 import com.digiyac.core.delivery.PaymentMode;
 import com.digiyac.core.delivery.event.OrderAssignedEvent;
 import com.digiyac.core.delivery.event.OrderCancelledEvent;
 import com.digiyac.core.delivery.event.OrderReadyForDispatchEvent;
+import com.digiyac.core.delivery.event.OrderTrackingStateChangedEvent;
+import com.digiyac.core.delivery.port.ActiveRunnerOrderView;
 import com.digiyac.core.delivery.port.DeliveryDispatchPort;
 import com.digiyac.core.delivery.port.OpenDispatchOrderView;
 import com.digiyac.core.dispatch.dto.DispatchOfferResponse;
+import com.digiyac.core.dispatch.dto.OrderTrackingUpdateResponse;
 import com.digiyac.core.dispatch.dto.RunnerPresenceRequest;
 import com.digiyac.core.dispatch.dto.RunnerPresenceResponse;
 import com.digiyac.core.dispatch.service.DispatchService;
+import com.digiyac.core.geo.CourierTelemetry;
+import com.digiyac.core.geo.CourierTelemetryPort;
 import com.digiyac.core.geo.NearbyRunner;
 import com.digiyac.core.geo.RunnerPresencePort;
 import com.digiyac.core.identity.IdentityFacade;
@@ -20,20 +28,27 @@ import com.digiyac.core.identity.UserSummary;
 import com.digiyac.core.wallet.WalletFacade;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpStatus;
 
 import java.lang.reflect.Proxy;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class DispatchServiceTest {
 
@@ -42,7 +57,13 @@ class DispatchServiceTest {
     private Map<UUID, TransportMode> transportModes;
     private Map<UUID, NearbyRunner> onlineRunners;
     private List<OpenDispatchOrderView> searchingOrders;
+    private List<ActiveRunnerOrderView> activeRunnerOrders;
     private List<DispatchOfferResponse> pushedOffers;
+    private Map<UUID, CourierTelemetry> recordedTelemetry;
+    private List<OrderTrackingUpdateResponse> publishedTrackingUpdates;
+    private AtomicReference<Instant> currentInstant;
+    private AtomicInteger searchingOrderLookups;
+    private AtomicBoolean failMarkOnline;
     private DispatchService dispatchService;
 
     @BeforeEach
@@ -52,7 +73,13 @@ class DispatchServiceTest {
         transportModes = new HashMap<>();
         onlineRunners = new HashMap<>();
         searchingOrders = new ArrayList<>();
+        activeRunnerOrders = new ArrayList<>();
         pushedOffers = new ArrayList<>();
+        recordedTelemetry = new HashMap<>();
+        publishedTrackingUpdates = new ArrayList<>();
+        currentInstant = new AtomicReference<>(Instant.parse("2026-12-16T08:00:00Z"));
+        searchingOrderLookups = new AtomicInteger(0);
+        failMarkOnline = new AtomicBoolean(false);
 
         IdentityFacade identityFacade = new IdentityFacade() {
             @Override
@@ -83,6 +110,9 @@ class DispatchServiceTest {
         RunnerPresencePort presencePort = new RunnerPresencePort() {
             @Override
             public void markOnline(UUID universityId, UUID runnerId, double lat, double lng) {
+                if (failMarkOnline.get()) {
+                    throw new RuntimeException("Redis temporarily unavailable");
+                }
                 onlineRunners.put(runnerId, new NearbyRunner(runnerId, onlineRunners.size() * 50.0, lat, lng));
             }
 
@@ -110,6 +140,7 @@ class DispatchServiceTest {
         DeliveryDispatchPort deliveryDispatchPort = new DeliveryDispatchPort() {
             @Override
             public List<OpenDispatchOrderView> findSearchingOrdersByUniversity(UUID universityId) {
+                searchingOrderLookups.incrementAndGet();
                 return searchingOrders.stream()
                         .filter(o -> o.universityId().equals(universityId))
                         .toList();
@@ -119,17 +150,47 @@ class DispatchServiceTest {
             public List<OpenDispatchOrderView> findAllSearchingOrders() {
                 return List.copyOf(searchingOrders);
             }
+
+            @Override
+            public List<ActiveRunnerOrderView> findActiveOrdersForRunner(UUID runnerId) {
+                return activeRunnerOrders.stream()
+                        .filter(o -> runnerId.equals(o.runnerId()))
+                        .toList();
+            }
         };
 
-        Clock fixedClock = Clock.fixed(Instant.parse("2026-12-16T08:00:00Z"), ZoneOffset.UTC);
+        CourierTelemetryPort telemetryPort = new CourierTelemetryPort() {
+            @Override
+            public void recordTelemetry(UUID runnerId, CourierTelemetry telemetry) {
+                recordedTelemetry.put(runnerId, telemetry);
+            }
+
+            @Override
+            public Optional<CourierTelemetry> findLatestTelemetry(UUID runnerId) {
+                return Optional.ofNullable(recordedTelemetry.get(runnerId));
+            }
+
+            @Override
+            public void clearTelemetry(UUID runnerId) {
+                recordedTelemetry.remove(runnerId);
+            }
+        };
+
+        Clock mutableClock = new Clock() {
+            @Override public ZoneOffset getZone() { return ZoneOffset.UTC; }
+            @Override public Clock withZone(ZoneId zone) { return this; }
+            @Override public Instant instant() { return currentInstant.get(); }
+        };
         dispatchService = new DispatchService(
                 identityFacade,
                 walletFacade,
                 presencePort,
                 deliveryDispatchPort,
                 (runnerId, offer) -> pushedOffers.add(offer),
+                telemetryPort,
+                (orderId, requesterId, update) -> publishedTrackingUpdates.add(update),
                 90L,
-                fixedClock
+                mutableClock
         );
     }
 
@@ -260,5 +321,113 @@ class DispatchServiceTest {
 
         assertThat(dispatchService.getPresence(runner, ttuId).online()).isFalse();
         assertThat(dispatchService.listActiveOffersForRunner(runner)).isEmpty();
+    }
+
+    @Test
+    void telemetryRecordsNormalizedCoordinatesBroadcastsEtaGuardsTerminalRaceAndThrottles() {
+        UUID runner = UUID.randomUUID();
+        UUID requester = UUID.randomUUID();
+        UUID orderId = UUID.randomUUID();
+        transportModes.put(runner, TransportMode.BIKE);
+
+        activeRunnerOrders.add(new ActiveRunnerOrderView(
+                orderId, "DGY-LIVE01", requester, runner,
+                FulfillmentMode.ON_DEMAND, OrderStatus.IN_TRANSIT,
+                4.9091, -1.7564,
+                4.9001, -1.7660,
+                null
+        ));
+
+        dispatchService.recordTelemetry(
+                runner, new RunnerPresenceRequest(ttuId, 4.9050, -1.7600, 360.0, 9.5));
+
+        // Telemetry endpoint must NEVER amplify into campus-wide dispatch wave scans
+        assertThat(searchingOrderLookups.get()).isZero();
+
+        CourierTelemetry saved = recordedTelemetry.get(runner);
+        assertThat(saved).isNotNull();
+        assertThat(saved.lat()).isEqualTo(4.9050);
+        assertThat(saved.lng()).isEqualTo(-1.7600);
+        assertThat(saved.headingDegrees()).isEqualTo(0.0);
+        assertThat(saved.speedMps()).isEqualTo(9.5);
+        assertThat(saved.transportMode()).isEqualTo("BIKE");
+
+        assertThat(publishedTrackingUpdates).hasSize(1);
+        OrderTrackingUpdateResponse liveUpdate = publishedTrackingUpdates.getFirst();
+        assertThat(liveUpdate.orderId()).isEqualTo(orderId);
+        assertThat(liveUpdate.trackingCode()).isEqualTo("DGY-LIVE01");
+        assertThat(liveUpdate.leg()).isEqualTo("TO_DROPOFF");
+        assertThat(liveUpdate.etaMinutes()).isPositive();
+        assertThat(liveUpdate.distanceRemainingMeters()).isPositive();
+
+        // Redis presence outage during telemetry still degrades gracefully and emits STOMP update
+        failMarkOnline.set(true);
+        dispatchService.recordTelemetry(
+                runner, new RunnerPresenceRequest(ttuId, 4.9002, -1.7659, 180.0, 2.0));
+        assertThat(publishedTrackingUpdates).hasSize(2);
+        failMarkOnline.set(false);
+
+        // State transition (arriveAtDropoff) emits immediate AT_DROPOFF / 0-min STOMP update without DB read
+        dispatchService.onOrderTrackingStateChanged(new OrderTrackingStateChangedEvent(
+                orderId, "DGY-LIVE01", requester, runner,
+                FulfillmentMode.ON_DEMAND, OrderStatus.IN_TRANSIT,
+                4.9091, -1.7564, 4.9001, -1.7660, currentInstant.get(), 3L
+        ));
+        assertThat(publishedTrackingUpdates).hasSize(3);
+        assertThat(publishedTrackingUpdates.getLast().leg()).isEqualTo("AT_DROPOFF");
+        assertThat(publishedTrackingUpdates.getLast().etaMinutes()).isZero();
+
+        // Corridor trip state transitions are completely ignored
+        dispatchService.onOrderTrackingStateChanged(new OrderTrackingStateChangedEvent(
+                UUID.randomUUID(), "DGY-COR001", requester, runner,
+                FulfillmentMode.CORRIDOR_TRIP, OrderStatus.ASSIGNED,
+                4.9091, -1.7564, 4.9091, -1.7564, null, 1L
+        ));
+        assertThat(publishedTrackingUpdates).hasSize(3);
+
+        // Non-finite coordinates are rejected before mutating telemetry
+        assertThatThrownBy(() -> dispatchService.recordTelemetry(
+                runner, new RunnerPresenceRequest(ttuId, Double.NaN, -1.76)))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // Terminal delivery emits a pin-clearing payload AND blocks late racing telemetry from overwriting it
+        dispatchService.onOrderTrackingStateChanged(new OrderTrackingStateChangedEvent(
+                orderId, "DGY-LIVE01", requester, runner,
+                FulfillmentMode.ON_DEMAND, OrderStatus.DELIVERED,
+                4.9091, -1.7564, 4.9001, -1.7660, currentInstant.get(), 4L
+        ));
+        assertThat(publishedTrackingUpdates).hasSize(4);
+        OrderTrackingUpdateResponse cleared = publishedTrackingUpdates.getLast();
+        assertThat(cleared.orderId()).isEqualTo(orderId);
+        assertThat(cleared.status()).isEqualTo(OrderStatus.DELIVERED);
+        assertThat(cleared.lat()).isNull();
+        assertThat(cleared.lng()).isNull();
+        assertThat(cleared.etaMinutes()).isNull();
+
+        // Even if an in-flight read still had the order in activeRunnerOrders, terminal guard prevents re-emitting a pin
+        dispatchService.recordTelemetry(
+                runner, new RunnerPresenceRequest(ttuId, 4.9002, -1.7659, 180.0, 2.0));
+        assertThat(publishedTrackingUpdates).hasSize(4);
+
+        // Going offline clears ephemeral courier telemetry
+        dispatchService.goOffline(runner, ttuId);
+        assertThat(recordedTelemetry).doesNotContainKey(runner);
+
+        // Per-runner telemetry rate limit enforces 30/min and resets after 61s
+        UUID noisyRunner = UUID.randomUUID();
+        activeRunnerOrders.clear();
+        for (int i = 0; i < 30; i++) {
+            dispatchService.recordTelemetry(
+                    noisyRunner, new RunnerPresenceRequest(ttuId, 4.9050, -1.7600));
+        }
+        assertThat(searchingOrderLookups.get()).isZero();
+        assertThatThrownBy(() -> dispatchService.recordTelemetry(
+                noisyRunner, new RunnerPresenceRequest(ttuId, 4.9050, -1.7600)))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS));
+
+        currentInstant.set(currentInstant.get().plusSeconds(61));
+        dispatchService.recordTelemetry(
+                noisyRunner, new RunnerPresenceRequest(ttuId, 4.9050, -1.7600));
     }
 }
