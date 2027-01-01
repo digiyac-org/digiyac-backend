@@ -175,7 +175,7 @@ public class AuthSessionService {
         String trimmed = rawIdentifier.trim();
         Optional<UUID> userIdOpt = trimmed.contains("@")
                 ? userRepository.findIdByEmailIgnoreCase(IdentityService.normalizeEmail(trimmed))
-                : userRepository.findIdByPhone(IdentityService.normalizePhone(trimmed));
+                : userRepository.findIdByPhone(IdentityService.normalizePhoneForLookup(trimmed));
 
         if (userIdOpt.isEmpty()) {
             return;

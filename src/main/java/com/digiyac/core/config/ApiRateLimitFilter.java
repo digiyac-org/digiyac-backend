@@ -34,6 +34,8 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
     private static final int AUTH_LOGOUT_IP_LIMIT = 60;
     private static final int PASSWORD_RESET_REQUEST_IP_LIMIT = 20;
     private static final int PASSWORD_RESET_CONFIRM_IP_LIMIT = 20;
+    private static final int OTP_REQUEST_IP_LIMIT = 10;
+    private static final int OTP_VERIFY_IP_LIMIT = 20;
     // Supports 5s live tracking polls across shared campus Wi-Fi NATs while curbing scraping.
     private static final int TRACK_LIMIT = 60;
     // NAT-safe IP burst ceiling for courier GPS telemetry and presence updates (per-runner 30/min in DispatchService).
@@ -151,6 +153,12 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
         }
         if (HttpMethod.POST.matches(method) && "/api/v1/auth/password-reset/confirm".equals(path)) {
             return new RateRule("auth-password-reset-confirm", PASSWORD_RESET_CONFIRM_IP_LIMIT);
+        }
+        if (HttpMethod.POST.matches(method) && "/api/v1/auth/otp/request".equals(path)) {
+            return new RateRule("auth-otp-request", OTP_REQUEST_IP_LIMIT);
+        }
+        if (HttpMethod.POST.matches(method) && "/api/v1/auth/otp/verify".equals(path)) {
+            return new RateRule("auth-otp-verify", OTP_VERIFY_IP_LIMIT);
         }
         if (HttpMethod.POST.matches(method) && path.startsWith("/api/v1/auth/")) {
             return new RateRule("auth", AUTH_LIMIT);

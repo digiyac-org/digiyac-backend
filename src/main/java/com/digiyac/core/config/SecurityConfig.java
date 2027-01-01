@@ -63,7 +63,9 @@ public class SecurityConfig {
                                 "/api/v1/auth/guest",
                                 "/api/v1/auth/refresh",
                                 "/api/v1/auth/password-reset/request",
-                                "/api/v1/auth/password-reset/confirm"
+                                "/api/v1/auth/password-reset/confirm",
+                                "/api/v1/auth/otp/request",
+                                "/api/v1/auth/otp/verify"
                         ).permitAll()
                         .requestMatchers(
                                 "/api/v1/system/ping",

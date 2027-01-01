@@ -8,15 +8,22 @@ import com.digiyac.core.identity.dto.AuthTokenResponse;
 import com.digiyac.core.identity.dto.GuestCheckoutRequest;
 import com.digiyac.core.identity.dto.LoginRequest;
 import com.digiyac.core.identity.dto.LogoutRequest;
+import com.digiyac.core.identity.dto.OtpChallengeResponse;
+import com.digiyac.core.identity.dto.OtpRequestDto;
+import com.digiyac.core.identity.dto.OtpVerifyRequest;
+import com.digiyac.core.identity.dto.OtpVerifyResponse;
 import com.digiyac.core.identity.dto.PasswordResetConfirmRequest;
 import com.digiyac.core.identity.dto.PasswordResetRequest;
 import com.digiyac.core.identity.dto.RefreshTokenRequest;
 import com.digiyac.core.identity.dto.RegisterUserRequest;
 import com.digiyac.core.identity.service.AuthSessionService;
 import com.digiyac.core.identity.service.IdentityService;
+import com.digiyac.core.identity.service.OtpVerificationService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -43,15 +50,40 @@ public class AuthController {
     private final IdentityService identityService;
     private final AuthSessionService authSessionService;
     private final ObjectMapper objectMapper;
+    private final java.util.function.Supplier<OtpVerificationService> otpVerificationServiceSupplier;
 
     public AuthController(
             IdentityService identityService,
             AuthSessionService authSessionService,
             ObjectMapper objectMapper
     ) {
+        this(identityService, authSessionService, objectMapper, (OtpVerificationService) null);
+    }
+
+    public AuthController(
+            IdentityService identityService,
+            AuthSessionService authSessionService,
+            ObjectMapper objectMapper,
+            OtpVerificationService otpVerificationService
+    ) {
         this.identityService = identityService;
         this.authSessionService = authSessionService;
         this.objectMapper = objectMapper;
+        this.otpVerificationServiceSupplier = () -> otpVerificationService;
+    }
+
+    @Autowired
+    public AuthController(
+            IdentityService identityService,
+            AuthSessionService authSessionService,
+            ObjectMapper objectMapper,
+            ObjectProvider<OtpVerificationService> otpVerificationServiceProvider
+    ) {
+        this.identityService = identityService;
+        this.authSessionService = authSessionService;
+        this.objectMapper = objectMapper;
+        this.otpVerificationServiceSupplier = () ->
+                otpVerificationServiceProvider != null ? otpVerificationServiceProvider.getIfAvailable() : null;
     }
 
     @PostMapping("/register")
@@ -137,6 +169,26 @@ public class AuthController {
     public ApiResponse<Void> confirmPasswordReset(@Valid @RequestBody PasswordResetConfirmRequest request) {
         authSessionService.confirmPasswordReset(request.token(), request.newPassword());
         return ApiResponse.ok("Password has been reset; please sign in with your new password.", null);
+    }
+
+    @PostMapping("/otp/request")
+    public ApiResponse<OtpChallengeResponse> requestOtp(@Valid @RequestBody OtpRequestDto request) {
+        OtpVerificationService otpService = requireOtpService();
+        return ApiResponse.ok("Verification code sent", otpService.requestOtp(request));
+    }
+
+    @PostMapping("/otp/verify")
+    public ApiResponse<OtpVerifyResponse> verifyOtp(@Valid @RequestBody OtpVerifyRequest request) {
+        OtpVerificationService otpService = requireOtpService();
+        return ApiResponse.ok("Verification successful", otpService.verifyOtp(request));
+    }
+
+    private OtpVerificationService requireOtpService() {
+        OtpVerificationService service = otpVerificationServiceSupplier.get();
+        if (service == null) {
+            throw new DomainException(HttpStatus.SERVICE_UNAVAILABLE, "OTP verification service is unavailable");
+        }
+        return service;
     }
 
     private <T> T readOptionalJsonBody(HttpServletRequest request, Class<T> targetType) {

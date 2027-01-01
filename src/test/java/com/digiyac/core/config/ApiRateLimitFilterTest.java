@@ -136,5 +136,32 @@ class ApiRateLimitFilterTest {
         MockHttpServletResponse blockedTelRes = new MockHttpServletResponse();
         filter.doFilter(blockedTel, blockedTelRes, new MockFilterChain());
         assertThat(blockedTelRes.getStatus()).isEqualTo(429);
+
+        // OTP request (10/min) and verify (20/min) enforce independent IP buckets
+        for (int i = 0; i < 10; i++) {
+            MockHttpServletRequest otpReq = new MockHttpServletRequest("POST", "/api/v1/auth/otp/request");
+            otpReq.setRemoteAddr("10.0.0.8");
+            MockHttpServletResponse otpRes = new MockHttpServletResponse();
+            filter.doFilter(otpReq, otpRes, new MockFilterChain());
+            assertThat(otpRes.getStatus()).isEqualTo(200);
+        }
+        MockHttpServletRequest blockedOtpReq = new MockHttpServletRequest("POST", "/api/v1/auth/otp/request");
+        blockedOtpReq.setRemoteAddr("10.0.0.8");
+        MockHttpServletResponse blockedOtpRes = new MockHttpServletResponse();
+        filter.doFilter(blockedOtpReq, blockedOtpRes, new MockFilterChain());
+        assertThat(blockedOtpRes.getStatus()).isEqualTo(429);
+
+        for (int i = 0; i < 20; i++) {
+            MockHttpServletRequest verifyReq = new MockHttpServletRequest("POST", "/api/v1/auth/otp/verify");
+            verifyReq.setRemoteAddr("10.0.0.8");
+            MockHttpServletResponse verifyRes = new MockHttpServletResponse();
+            filter.doFilter(verifyReq, verifyRes, new MockFilterChain());
+            assertThat(verifyRes.getStatus()).isEqualTo(200);
+        }
+        MockHttpServletRequest blockedVerifyReq = new MockHttpServletRequest("POST", "/api/v1/auth/otp/verify");
+        blockedVerifyReq.setRemoteAddr("10.0.0.8");
+        MockHttpServletResponse blockedVerifyRes = new MockHttpServletResponse();
+        filter.doFilter(blockedVerifyReq, blockedVerifyRes, new MockFilterChain());
+        assertThat(blockedVerifyRes.getStatus()).isEqualTo(429);
     }
 }
