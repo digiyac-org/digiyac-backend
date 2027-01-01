@@ -38,6 +38,7 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
     private static final int OTP_VERIFY_IP_LIMIT = 20;
     // Supports 5s live tracking polls across shared campus Wi-Fi NATs while curbing scraping.
     private static final int TRACK_LIMIT = 60;
+    private static final int GEO_PLACES_IP_LIMIT = 60;
     // NAT-safe IP burst ceiling for courier GPS telemetry and presence updates (per-runner 30/min in DispatchService).
     private static final int DISPATCH_TELEMETRY_IP_LIMIT = 240;
     private static final int WEBHOOK_LIMIT = 120;
@@ -165,6 +166,10 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
         }
         if (HttpMethod.GET.matches(method) && path.startsWith("/api/v1/deliveries/track/")) {
             return new RateRule("track", TRACK_LIMIT);
+        }
+        if (HttpMethod.GET.matches(method)
+                && ("/api/v1/geo/places/search".equals(path) || "/api/v1/geo/places/reverse".equals(path))) {
+            return new RateRule("geo-places-ip", GEO_PLACES_IP_LIMIT);
         }
         if (HttpMethod.POST.matches(method) && "/api/v1/payments/webhooks/paystack".equals(path)) {
             return new RateRule("paystack-webhook", WEBHOOK_LIMIT);

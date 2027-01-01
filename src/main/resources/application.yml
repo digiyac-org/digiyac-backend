@@ -81,6 +81,22 @@ digiyac:
       api-key: ${RESEND_API_KEY:}
       base-url: ${RESEND_BASE_URL:https://api.resend.com}
       from-address: ${RESEND_FROM_ADDRESS:DIGIYAC <no-reply@digiyac.com>}
+  geo:
+    user-agent: ${GEO_USER_AGENT:DIGIYAC/1.0 (https://digiyac.com; support@digiyac.com)}
+    connect-timeout-ms: ${GEO_CONNECT_TIMEOUT_MS:3000}
+    read-timeout-ms: ${GEO_READ_TIMEOUT_MS:4000}
+    cache-ttl-minutes: ${GEO_CACHE_TTL_MINUTES:30}
+    mapbox:
+      access-token: ${MAPBOX_ACCESS_TOKEN:}
+      base-url: ${MAPBOX_BASE_URL:https://api.mapbox.com}
+    google:
+      api-key: ${GOOGLE_MAPS_API_KEY:}
+      places-base-url: ${GOOGLE_PLACES_BASE_URL:https://places.googleapis.com}
+      geocode-base-url: ${GOOGLE_GEOCODE_BASE_URL:https://maps.googleapis.com}
+    photon:
+      base-url: ${PHOTON_BASE_URL:https://photon.komoot.io}
+    nominatim:
+      base-url: ${NOMINATIM_BASE_URL:https://nominatim.openstreetmap.org}
   wallet:
     default-debt-limit-minor: ${DEFAULT_DEBT_LIMIT_MINOR:5000}
   admin:
