@@ -376,4 +376,26 @@ class PaystackPaymentServiceTest {
                 service.latestEscrowPaymentForOrder(orderId, traveler));
         assertEquals(HttpStatus.FORBIDDEN, viewEx.getStatus());
     }
+
+    @Test
+    void blocksEscrowPaymentInitializationBeforeCourierMatches() {
+        UUID orderId = UUID.randomUUID();
+        when(identityFacade.requireActiveUser(userId)).thenReturn(new UserSummary(
+                userId, UUID.randomUUID(), "Ama", "+233241000001", "ama@example.com", UserRole.CUSTOMER, AccountTier.STANDARD, false
+        ));
+        when(deliveryService.getOrder(orderId, user)).thenReturn(new DeliveryOrderResponse(
+                orderId, "DGY-UNMATCH", UUID.randomUUID(), userId, null, "Library", "Hostel",
+                4.9, -1.75, 4.91, -1.76, "Receiver", "Books", PaymentMode.ESCROW, "GHS", 1500L,
+                OrderStatus.SEARCHING_RUNNER, null, null, null, Instant.now(),
+                true, Instant.now()
+        ));
+
+        DomainException ex = assertThrows(DomainException.class, () -> service.initializePayment(
+                user,
+                new InitializePaymentRequest(PaymentPurpose.ORDER_ESCROW, PaymentChannel.MTN_MOMO, null, orderId, "ama@example.com", "0241000001")
+        ));
+        assertEquals(HttpStatus.CONFLICT, ex.getStatus());
+        verify(paystackClient, never()).chargeMobileMoney(anyString(), Mockito.anyLong(), anyString(), anyString(), anyString(), any());
+        verify(paymentRepository, never()).save(any());
+    }
 }

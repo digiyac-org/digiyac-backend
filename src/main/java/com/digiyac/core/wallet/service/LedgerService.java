@@ -162,6 +162,15 @@ public class LedgerService implements WalletFacade {
         );
     }
 
+    public boolean isEscrowLocked(UUID orderId) {
+        if (orderId == null) {
+            return false;
+        }
+        return entryRepository.existsByReferenceTypeAndReferenceId(LedgerReferenceType.ORDER_ESCROW_LOCK, orderId)
+                && !entryRepository.existsByReferenceTypeAndReferenceId(LedgerReferenceType.ORDER_SETTLEMENT, orderId)
+                && !entryRepository.existsByReferenceTypeAndReferenceId(LedgerReferenceType.ORDER_ESCROW_REFUND, orderId);
+    }
+
     @Transactional
     public boolean refundEscrowIfLocked(UUID orderId, UUID requesterId, Money deliveryFee) {
         requirePositive(deliveryFee);

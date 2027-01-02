@@ -22,6 +22,10 @@ public interface DeliverySettlementPort {
         return false;
     }
 
+    default boolean isEscrowLocked(UUID orderId) {
+        return false;
+    }
+
     default boolean isCourierBlockedFromCashOrders(UUID runnerId, String currency) {
         return false;
     }

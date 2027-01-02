@@ -194,7 +194,8 @@ public class DeliveryOrderEntity {
         this.currency = currency;
         this.deliveryFeeMinor = deliveryFeeMinor;
         this.commissionBps = commissionBps;
-        this.status = paymentMode == PaymentMode.ESCROW ? OrderStatus.AWAITING_PAYMENT : OrderStatus.SEARCHING_RUNNER;
+        // On-demand deliveries always match a courier first before taking escrow payment.
+        this.status = OrderStatus.SEARCHING_RUNNER;
         this.pickupCodeHash = pickupCodeHash;
         this.deliveryOtpHash = deliveryOtpHash;
         this.otpFailedAttempts = 0;
@@ -203,31 +204,46 @@ public class DeliveryOrderEntity {
     }
 
     public void confirmEscrowPayment() {
-        if (this.status != OrderStatus.AWAITING_PAYMENT) {
-            throw DomainException.conflict("Order is not awaiting escrow payment");
+        confirmEscrowPayment(Instant.now());
+    }
+
+    public void confirmEscrowPayment(Instant now) {
+        if (this.paymentMode != PaymentMode.ESCROW) {
+            throw DomainException.conflict("Order does not use ESCROW payment mode");
         }
-        if (this.fulfillmentMode == FulfillmentMode.CORRIDOR_TRIP) {
-            this.status = OrderStatus.ASSIGNED;
-        } else {
-            this.status = OrderStatus.SEARCHING_RUNNER;
+        Instant ts = now != null ? now : Instant.now();
+        if (this.status == OrderStatus.AWAITING_PAYMENT) {
+            this.status = this.runnerId != null ? OrderStatus.ASSIGNED : OrderStatus.SEARCHING_RUNNER;
+            this.updatedAt = ts;
+            return;
         }
-        this.updatedAt = Instant.now();
+        if (this.status == OrderStatus.SEARCHING_RUNNER && this.fulfillmentMode == FulfillmentMode.ON_DEMAND) {
+            // In-flight MoMo payment completed right after the matched courier released back to dispatch.
+            this.updatedAt = ts;
+            return;
+        }
+        throw DomainException.conflict("Order is not awaiting escrow payment");
     }
 
     public void assignRunner(UUID runnerId) {
+        assignRunner(runnerId, false, Instant.now());
+    }
+
+    public void assignRunner(UUID runnerId, boolean requiresEscrowPayment, Instant now) {
         if (this.status != OrderStatus.SEARCHING_RUNNER) {
             throw DomainException.conflict("Order is no longer available for runner acceptance");
         }
+        Instant ts = now != null ? now : Instant.now();
         this.runnerId = runnerId;
-        this.status = OrderStatus.ASSIGNED;
-        this.updatedAt = Instant.now();
+        this.status = requiresEscrowPayment ? OrderStatus.AWAITING_PAYMENT : OrderStatus.ASSIGNED;
+        this.updatedAt = ts;
     }
 
     public void releaseByRunner(Instant now) {
         if (this.fulfillmentMode != FulfillmentMode.ON_DEMAND) {
             throw DomainException.conflict("Corridor trip bookings cannot be released to on-demand dispatch");
         }
-        if (this.status != OrderStatus.ASSIGNED) {
+        if (this.status != OrderStatus.ASSIGNED && this.status != OrderStatus.AWAITING_PAYMENT) {
             throw DomainException.conflict("Order can only be released before arriving at pickup");
         }
         Instant ts = now != null ? now : Instant.now();
@@ -341,6 +357,7 @@ public class DeliveryOrderEntity {
         this.travelerTripId = travelerTripId;
         this.parcelSize = parcelSize;
         this.runnerId = travelerUserId;
+        this.status = OrderStatus.AWAITING_PAYMENT;
         this.updatedAt = Instant.now();
     }
 

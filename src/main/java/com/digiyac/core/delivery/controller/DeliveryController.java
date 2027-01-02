@@ -1,6 +1,7 @@
 package com.digiyac.core.delivery.controller;
 
 import com.digiyac.core.common.ApiResponse;
+import com.digiyac.core.delivery.OrderStatus;
 import com.digiyac.core.delivery.dto.CompleteDeliveryRequest;
 import com.digiyac.core.delivery.dto.ConfirmPickupRequest;
 import com.digiyac.core.delivery.dto.CreateDeliveryOrderRequest;
@@ -73,7 +74,11 @@ public class DeliveryController {
     @PostMapping("/{orderId}/confirm-escrow")
     @PreAuthorize("hasAnyRole('ADMIN','SUPER_ADMIN')")
     public ApiResponse<DeliveryOrderResponse> confirmEscrow(@PathVariable UUID orderId) {
-        return ApiResponse.ok("Escrow confirmed; searching runner", deliveryService.confirmEscrowPayment(orderId));
+        DeliveryOrderResponse updated = deliveryService.confirmEscrowPaymentStrict(orderId);
+        String msg = updated.status() == OrderStatus.ASSIGNED
+                ? "Escrow confirmed; courier assigned"
+                : "Escrow confirmed; searching runner";
+        return ApiResponse.ok(msg, updated);
     }
 
     @PostMapping("/{orderId}/pay-escrow")
@@ -81,10 +86,8 @@ public class DeliveryController {
             @PathVariable UUID orderId,
             @AuthenticationPrincipal AuthenticatedUser currentUser
     ) {
-        return ApiResponse.ok(
-                "Escrow payment confirmed; searching for a nearby courier",
-                deliveryService.payEscrowAsRequester(orderId, currentUser.userId())
-        );
+        DeliveryOrderResponse updated = deliveryService.payEscrowAsRequester(orderId, currentUser.userId());
+        return ApiResponse.ok("Escrow payment confirmed; courier assigned", updated);
     }
 
     @PostMapping("/{orderId}/accept")
@@ -92,7 +95,11 @@ public class DeliveryController {
             @PathVariable UUID orderId,
             @AuthenticationPrincipal AuthenticatedUser currentUser
     ) {
-        return ApiResponse.ok("Order assigned", deliveryService.acceptOrder(orderId, currentUser.userId()));
+        DeliveryOrderResponse updated = deliveryService.acceptOrder(orderId, currentUser.userId());
+        String msg = updated.status() == OrderStatus.AWAITING_PAYMENT
+                ? "Courier matched; awaiting sender escrow"
+                : "Order assigned";
+        return ApiResponse.ok(msg, updated);
     }
 
     @PostMapping("/{orderId}/release")

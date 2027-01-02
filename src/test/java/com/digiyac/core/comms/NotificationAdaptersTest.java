@@ -154,6 +154,28 @@ class NotificationAdaptersTest {
                 "Courier assigned for DGY-ALRT01",
                 "DIGIYAC: A verified courier is on the way for parcel DGY-ALRT01. Track live: https://digiyac.com/d/DGY-ALRT01"
         );
+
+        // When an ESCROW order matches a courier (AWAITING_PAYMENT), alert prompts sender to confirm escrow
+        UUID awaitingOrderId = UUID.randomUUID();
+        when(chatPort.findOrderForChat(awaitingOrderId)).thenReturn(Optional.of(
+                new DeliveryChatOrderView(awaitingOrderId, "DGY-MATCH1", requesterId, runnerId, OrderStatus.AWAITING_PAYMENT)));
+        listener.onOrderAssigned(new OrderAssignedEvent(awaitingOrderId, "DGY-MATCH1", runnerId));
+        verify(bridge).sendTransactionalAlert(
+                "ama@digiyac.gh",
+                "+233241234567",
+                "Courier matched for DGY-MATCH1",
+                "DIGIYAC: A verified courier accepted parcel DGY-MATCH1. Confirm escrow payment to start pickup: https://digiyac.com/checkout/" + awaitingOrderId
+        );
+
+        // Released or cancelled orders must never dispatch a false "courier is on the way" alert
+        for (OrderStatus staleStatus : List.of(OrderStatus.SEARCHING_RUNNER, OrderStatus.CANCELLED, OrderStatus.REFUNDED)) {
+            UUID staleOrderId = UUID.randomUUID();
+            when(chatPort.findOrderForChat(staleOrderId)).thenReturn(Optional.of(
+                    new DeliveryChatOrderView(staleOrderId, "DGY-STALE1", requesterId, null, staleStatus)));
+            listener.onOrderAssigned(new OrderAssignedEvent(staleOrderId, "DGY-STALE1", runnerId));
+        }
+        org.mockito.Mockito.verify(bridge, org.mockito.Mockito.times(2))
+                .sendTransactionalAlert(any(), any(), any(), any());
     }
 
     @Test

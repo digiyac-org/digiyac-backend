@@ -11,6 +11,7 @@ import com.digiyac.core.delivery.dto.GeoLocationRequest;
 import com.digiyac.core.delivery.dto.OrderCreatedResponse;
 import com.digiyac.core.delivery.dto.PublicTrackingResponse;
 import com.digiyac.core.delivery.entity.DeliveryOrderEntity;
+import com.digiyac.core.delivery.event.OrderAssignedEvent;
 import com.digiyac.core.delivery.event.OrderCancelledEvent;
 import com.digiyac.core.delivery.event.OrderReadyForDispatchEvent;
 import com.digiyac.core.delivery.event.OrderReleasedByRunnerEvent;
@@ -187,6 +188,11 @@ class DeliveryServiceTest {
             }
 
             @Override
+            public boolean isEscrowLocked(UUID orderId) {
+                return lockedEscrowOrderIds.contains(orderId);
+            }
+
+            @Override
             public boolean isCourierBlockedFromCashOrders(UUID rId, String currency) {
                 return cashBlockedRunnerIds.contains(rId);
             }
@@ -203,7 +209,7 @@ class DeliveryServiceTest {
     }
 
     @Test
-    void fullEscrowDeliveryLifecycleCompletesWithGeofenceAndOtpAndSettles() {
+    void fullEscrowDeliveryLifecycleMatchesRunnerBeforeTakingEscrowAndCompletesWithGeofenceAndOtp() {
         OrderCreatedResponse created = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
                 campusId, null, null,
                 "Engineering Block B", "Moremi Hall Gate",
@@ -213,17 +219,32 @@ class DeliveryServiceTest {
         ));
 
         UUID orderId = created.order().id();
-        assertThat(created.order().status()).isEqualTo(OrderStatus.AWAITING_PAYMENT);
+        assertThat(created.order().status()).isEqualTo(OrderStatus.SEARCHING_RUNNER);
+        assertThat(created.order().fulfillmentMode()).isEqualTo(FulfillmentMode.ON_DEMAND);
         assertThat(created.pickupCode()).matches("\\d{4}");
         assertThat(created.deliveryOtp()).matches("\\d{4}");
-        assertThat(publishedEvents).isEmpty();
+        assertThat(publishedEvents).hasSize(1).first().isInstanceOf(OrderReadyForDispatchEvent.class);
+        publishedEvents.clear();
 
-        DeliveryOrderResponse ready = deliveryService.confirmEscrowPayment(orderId);
-        assertThat(ready.status()).isEqualTo(OrderStatus.SEARCHING_RUNNER);
-        assertThat(publishedEvents).hasSize(1);
+        // Courier accepts first -> moves to AWAITING_PAYMENT with runnerId matched, visible in courier active list
+        DeliveryOrderResponse matched = deliveryService.acceptOrder(orderId, runnerId);
+        assertThat(matched.status()).isEqualTo(OrderStatus.AWAITING_PAYMENT);
+        assertThat(matched.runnerId()).isEqualTo(runnerId);
+        assertThat(deliveryService.myActiveRunnerOrders(runnerId))
+                .extracting(DeliveryOrderResponse::id)
+                .containsExactly(orderId);
 
-        DeliveryOrderResponse assigned = deliveryService.acceptOrder(orderId, runnerId);
+        // Courier cannot arrive at pickup before sender confirms escrow payment
+        assertThatThrownBy(() -> deliveryService.arriveAtPickup(orderId, runnerId, new GeoLocationRequest(6.51795, 3.39675)))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.CONFLICT))
+                .hasMessageContaining("ASSIGNED");
+
+        // Sender confirms escrow payment -> moves to ASSIGNED and unlocks pickup
+        DeliveryOrderResponse assigned = deliveryService.confirmEscrowPayment(orderId);
+        lockedEscrowOrderIds.add(orderId);
         assertThat(assigned.status()).isEqualTo(OrderStatus.ASSIGNED);
+        assertThat(assigned.runnerId()).isEqualTo(runnerId);
 
         assertThatThrownBy(() -> deliveryService.arriveAtPickup(orderId, runnerId, new GeoLocationRequest(6.5194, 3.3988)))
                 .isInstanceOf(DomainException.class)
@@ -279,7 +300,7 @@ class DeliveryServiceTest {
     }
 
     @Test
-    void payEscrowAsRequesterTransitionsToSearchingAndPublishesDispatchEvent() {
+    void payEscrowAsRequesterRequiresCourierMatchFirstAndTransitionsToAssigned() {
         DeliveryService sandboxService = new DeliveryService(
                 orderRepository,
                 identityFacade,
@@ -300,17 +321,23 @@ class DeliveryServiceTest {
                 PaymentMode.ESCROW, true
         ));
         UUID orderId = created.order().id();
-        assertThat(created.order().status()).isEqualTo(OrderStatus.AWAITING_PAYMENT);
-        assertThat(publishedEvents).isEmpty();
+        assertThat(created.order().status()).isEqualTo(OrderStatus.SEARCHING_RUNNER);
+
+        // Cannot pay escrow before a courier accepts
+        assertThatThrownBy(() -> sandboxService.payEscrowAsRequester(orderId, senderId))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.CONFLICT))
+                .hasMessageContaining("after a courier accepts");
+
+        sandboxService.acceptOrder(orderId, runnerId);
+        assertThat(orders.get(orderId).getStatus()).isEqualTo(OrderStatus.AWAITING_PAYMENT);
+        publishedEvents.clear();
 
         DeliveryOrderResponse paid = sandboxService.payEscrowAsRequester(orderId, senderId);
-        assertThat(paid.status()).isEqualTo(OrderStatus.SEARCHING_RUNNER);
-        assertThat(publishedEvents)
-                .hasSize(1)
-                .first()
-                .isInstanceOf(OrderReadyForDispatchEvent.class);
-        OrderReadyForDispatchEvent event = (OrderReadyForDispatchEvent) publishedEvents.get(0);
-        assertThat(event.orderId()).isEqualTo(orderId);
+        assertThat(paid.status()).isEqualTo(OrderStatus.ASSIGNED);
+        assertThat(paid.runnerId()).isEqualTo(runnerId);
+        assertThat(publishedEvents).anyMatch(OrderAssignedEvent.class::isInstance);
+        assertThat(publishedEvents).anyMatch(OrderTrackingStateChangedEvent.class::isInstance);
     }
 
     @Test
@@ -335,6 +362,8 @@ class DeliveryServiceTest {
                 PaymentMode.ESCROW, true
         ));
         UUID orderId = created.order().id();
+        sandboxService.acceptOrder(orderId, runnerId);
+        publishedEvents.clear();
         UUID otherUserId = UUID.randomUUID();
 
         assertThatThrownBy(() -> sandboxService.payEscrowAsRequester(orderId, otherUserId))
@@ -353,6 +382,8 @@ class DeliveryServiceTest {
         assertThat(publishedEvents).isEmpty();
 
         orders.get(orderId).attachCorridorTrip(UUID.randomUUID(), ParcelSize.SMALL_BOX, runnerId);
+        // Unpaid corridor drafts stay hidden from courier active list until paid
+        assertThat(deliveryService.myActiveRunnerOrders(runnerId)).isEmpty();
         assertThatThrownBy(() -> sandboxService.payEscrowAsRequester(orderId, senderId))
                 .isInstanceOf(DomainException.class)
                 .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.CONFLICT))
@@ -362,7 +393,7 @@ class DeliveryServiceTest {
     }
 
     @Test
-    void expireStaleOrdersUsesUpdatedAtForPaidEscrowOrdersSoFullSearchWindowApplies() {
+    void expireStaleOrdersUsesUpdatedAtForMatchedEscrowOrdersSoFullPaymentWindowApplies() {
         OrderCreatedResponse escrowOrder = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
                 campusId, null, null,
                 "Main Gate", "Hostel D",
@@ -372,14 +403,15 @@ class DeliveryServiceTest {
         ));
         UUID orderId = escrowOrder.order().id();
 
-        // Simulate order created at T=0 (12 minutes ago) and paid at T=12m (now)
+        // Simulate order created at T=0 (12 minutes ago) and matched by courier at T=12m (now)
         Instant t12 = Instant.now();
         orders.get(orderId).setCreatedAtForTest(t12.minusSeconds(12 * 60L));
-        deliveryService.confirmEscrowPayment(orderId);
+        deliveryService.acceptOrder(orderId, runnerId);
+        assertThat(orders.get(orderId).getStatus()).isEqualTo(OrderStatus.AWAITING_PAYMENT);
         publishedEvents.clear();
 
-        // At T=13m (1 minute after payment, 13 minutes after creation): must NOT expire
-        DeliveryService atT13 = new DeliveryService(
+        // At T=37m (25 minutes after match < 30m payment timeout, even though 37m after creation): must NOT expire
+        DeliveryService atT37 = new DeliveryService(
                 orderRepository,
                 identityFacade,
                 new DefaultDeliveryPricingAdapter(),
@@ -389,14 +421,14 @@ class DeliveryServiceTest {
                 true,
                 10L,
                 30L,
-                Clock.fixed(t12.plusSeconds(60L), ZoneOffset.UTC)
+                Clock.fixed(t12.plusSeconds(25 * 60L), ZoneOffset.UTC)
         );
-        assertThat(atT13.expireStaleOrders()).isZero();
-        assertThat(orders.get(orderId).getStatus()).isEqualTo(OrderStatus.SEARCHING_RUNNER);
+        assertThat(atT37.expireStaleOrders()).isZero();
+        assertThat(orders.get(orderId).getStatus()).isEqualTo(OrderStatus.AWAITING_PAYMENT);
         assertThat(publishedEvents).isEmpty();
 
-        // At T=23m (11 minutes after payment > 10m search timeout): must expire
-        DeliveryService atT23 = new DeliveryService(
+        // At T=45m (33 minutes after match > 30m payment timeout): must expire and emit terminal tracking clear
+        DeliveryService atT45 = new DeliveryService(
                 orderRepository,
                 identityFacade,
                 new DefaultDeliveryPricingAdapter(),
@@ -406,11 +438,13 @@ class DeliveryServiceTest {
                 true,
                 10L,
                 30L,
-                Clock.fixed(t12.plusSeconds(11 * 60L), ZoneOffset.UTC)
+                Clock.fixed(t12.plusSeconds(33 * 60L), ZoneOffset.UTC)
         );
-        assertThat(atT23.expireStaleOrders()).isEqualTo(1);
+        assertThat(atT45.expireStaleOrders()).isEqualTo(1);
         assertThat(orders.get(orderId).getStatus()).isEqualTo(OrderStatus.CANCELLED);
-        assertThat(publishedEvents).containsExactly(new OrderCancelledEvent(orderId));
+        assertThat(publishedEvents).contains(new OrderCancelledEvent(orderId));
+        assertThat(publishedEvents).anyMatch(e -> e instanceof OrderTrackingStateChangedEvent ev
+                && ev.orderId().equals(orderId) && ev.isTerminal());
     }
 
     @Test
@@ -469,6 +503,7 @@ class DeliveryServiceTest {
                 "Yaw", "+233243333333", "Parcel 2",
                 PaymentMode.ESCROW, true
         ));
+        deliveryService.acceptOrder(awaitingOrder.order().id(), runnerId);
         publishedEvents.clear();
 
         // 2 minutes later: neither order is stale (timeouts are 10m search, 30m payment)
@@ -523,7 +558,10 @@ class DeliveryServiceTest {
         );
         assertThat(thirtyFiveMinutesLater.expireStaleOrders()).isEqualTo(1);
         assertThat(orders.get(awaitingOrder.order().id()).getStatus()).isEqualTo(OrderStatus.CANCELLED);
-        assertThat(publishedEvents).containsExactly(new OrderCancelledEvent(awaitingOrder.order().id()));
+        assertThat(publishedEvents).hasSize(2);
+        assertThat(publishedEvents).contains(new OrderCancelledEvent(awaitingOrder.order().id()));
+        assertThat(publishedEvents).anyMatch(e -> e instanceof OrderTrackingStateChangedEvent ev
+                && ev.orderId().equals(awaitingOrder.order().id()) && ev.isTerminal());
     }
 
     @Test
@@ -575,8 +613,8 @@ class DeliveryServiceTest {
                 PaymentMode.ESCROW, true
         ));
         UUID orderId = escrowOrder.order().id();
-        deliveryService.confirmEscrowPayment(orderId);
         deliveryService.acceptOrder(orderId, runnerId);
+        deliveryService.confirmEscrowPayment(orderId);
         deliveryService.arriveAtPickup(orderId, runnerId, new GeoLocationRequest(6.5179, 3.3967));
 
         assertThatThrownBy(() -> deliveryService.confirmPickup(
@@ -603,8 +641,8 @@ class DeliveryServiceTest {
                 PaymentMode.ESCROW, true
         ));
         UUID freshId = fresh.order().id();
-        deliveryService.confirmEscrowPayment(freshId);
         deliveryService.acceptOrder(freshId, runnerId);
+        deliveryService.confirmEscrowPayment(freshId);
         deliveryService.arriveAtPickup(freshId, runnerId, new GeoLocationRequest(6.5179, 3.3967));
         deliveryService.confirmPickup(freshId, runnerId, new ConfirmPickupRequest("https://cdn.digiyac.gh/p.jpg", fresh.pickupCode()));
 
@@ -621,7 +659,7 @@ class DeliveryServiceTest {
     }
 
     @Test
-    void cancelAndExpireRefundLockedEscrowAndMarkOrderRefunded() {
+    void cancelAndExpireRefundLockedEscrowWhenCourierReleasedAfterFunding() {
         OrderCreatedResponse lockedCancel = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
                 campusId, null, null,
                 "Main Gate", "Hostel 1",
@@ -630,8 +668,11 @@ class DeliveryServiceTest {
                 PaymentMode.ESCROW, true
         ));
         UUID cancelId = lockedCancel.order().id();
+        deliveryService.acceptOrder(cancelId, runnerId);
         deliveryService.confirmEscrowPayment(cancelId);
         lockedEscrowOrderIds.add(cancelId);
+        // Courier releases after escrow funded -> order returns to SEARCHING_RUNNER with escrow locked
+        deliveryService.releaseOrder(cancelId, runnerId);
 
         DeliveryOrderResponse cancelled = deliveryService.cancelOrder(
                 cancelId, new AuthenticatedUser(senderId, UserRole.CUSTOMER, campusId, "+233240000000"));
@@ -646,8 +687,10 @@ class DeliveryServiceTest {
                 PaymentMode.ESCROW, true
         ));
         UUID expireId = lockedExpire.order().id();
+        deliveryService.acceptOrder(expireId, runnerId);
         deliveryService.confirmEscrowPayment(expireId);
         lockedEscrowOrderIds.add(expireId);
+        deliveryService.releaseOrder(expireId, runnerId);
 
         DeliveryService later = new DeliveryService(
                 orderRepository,
@@ -746,13 +789,15 @@ class DeliveryServiceTest {
         UUID orderId = created.order().id();
         String code = created.order().trackingCode();
 
-        // AWAITING_PAYMENT & SEARCHING_RUNNER must never leak courier coordinates
+        // SEARCHING_RUNNER & AWAITING_PAYMENT must never leak courier coordinates before escrow is funded
         assertThat(trackedService.trackByCode(code).liveCourier()).isNull();
-        trackedService.confirmEscrowPayment(orderId);
+        trackedService.acceptOrder(orderId, runnerId);
+        assertThat(orders.get(orderId).getStatus()).isEqualTo(OrderStatus.AWAITING_PAYMENT);
         assertThat(trackedService.trackByCode(code).liveCourier()).isNull();
 
-        // ASSIGNED -> TO_PICKUP + emits OrderTrackingStateChangedEvent
-        trackedService.acceptOrder(orderId, runnerId);
+        // confirmEscrowPayment -> ASSIGNED -> TO_PICKUP + emits OrderTrackingStateChangedEvent
+        trackedService.confirmEscrowPayment(orderId);
+        lockedEscrowOrderIds.add(orderId);
         PublicTrackingResponse assignedTrack = trackedService.trackByCode(code);
         assertThat(assignedTrack.liveCourier()).isNotNull();
         assertThat(assignedTrack.liveCourier().leg()).isEqualTo("TO_PICKUP");
@@ -826,8 +871,10 @@ class DeliveryServiceTest {
                 "Kojo", "+233241117777", "Charger",
                 PaymentMode.ESCROW, true
         ));
+        trackedService.acceptOrder(cancelled.order().id(), runnerId);
         trackedService.confirmEscrowPayment(cancelled.order().id());
         lockedEscrowOrderIds.add(cancelled.order().id());
+        trackedService.releaseOrder(cancelled.order().id(), runnerId);
         DeliveryOrderResponse refunded = trackedService.cancelOrder(
                 cancelled.order().id(),
                 new AuthenticatedUser(senderId, UserRole.CUSTOMER, campusId, "+233240000000")
@@ -883,9 +930,9 @@ class DeliveryServiceTest {
                 PaymentMode.ESCROW, true
         ));
         UUID assignedEscrowId = staleAssignedEscrow.order().id();
+        deliveryService.acceptOrder(assignedEscrowId, runnerId);
         deliveryService.confirmEscrowPayment(assignedEscrowId);
         lockedEscrowOrderIds.add(assignedEscrowId);
-        deliveryService.acceptOrder(assignedEscrowId, runnerId);
 
         OrderCreatedResponse staleArrivedEscrow = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
                 campusId, null, null,
@@ -895,9 +942,9 @@ class DeliveryServiceTest {
                 PaymentMode.ESCROW, true
         ));
         UUID arrivedEscrowId = staleArrivedEscrow.order().id();
+        deliveryService.acceptOrder(arrivedEscrowId, runnerId);
         deliveryService.confirmEscrowPayment(arrivedEscrowId);
         lockedEscrowOrderIds.add(arrivedEscrowId);
-        deliveryService.acceptOrder(arrivedEscrowId, runnerId);
         deliveryService.arriveAtPickup(arrivedEscrowId, runnerId, new GeoLocationRequest(6.5179, 3.3967));
 
         OrderCreatedResponse inTransitEscrow = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
@@ -908,9 +955,9 @@ class DeliveryServiceTest {
                 PaymentMode.ESCROW, true
         ));
         UUID inTransitId = inTransitEscrow.order().id();
+        deliveryService.acceptOrder(inTransitId, runnerId);
         deliveryService.confirmEscrowPayment(inTransitId);
         lockedEscrowOrderIds.add(inTransitId);
-        deliveryService.acceptOrder(inTransitId, runnerId);
         deliveryService.arriveAtPickup(inTransitId, runnerId, new GeoLocationRequest(6.5179, 3.3967));
         deliveryService.confirmPickup(
                 inTransitId, runnerId, new ConfirmPickupRequest("https://cdn.digiyac.gh/p.jpg", inTransitEscrow.pickupCode()));
@@ -936,8 +983,8 @@ class DeliveryServiceTest {
                 PaymentMode.ESCROW, true
         ));
         UUID unlockedEscrowId = unlockedEscrowAssigned.order().id();
-        deliveryService.confirmEscrowPayment(unlockedEscrowId);
         deliveryService.acceptOrder(unlockedEscrowId, runnerId);
+        deliveryService.confirmEscrowPayment(unlockedEscrowId);
 
         // Optimistic-lock contention during pre-pickup expiry skips safely without publishing events
         OrderCreatedResponse contendingAssigned = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
@@ -1059,15 +1106,23 @@ class DeliveryServiceTest {
                 PaymentMode.ESCROW, true
         ));
         UUID orderId = created.order().id();
-        deliveryService.confirmEscrowPayment(orderId);
-        lockedEscrowOrderIds.add(orderId);
 
         // SEARCHING_RUNNER (unassigned) rejects release with 403 (not assigned courier)
         assertThatThrownBy(() -> deliveryService.releaseOrder(orderId, runnerId))
                 .isInstanceOf(DomainException.class)
                 .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.FORBIDDEN));
 
+        // Courier accepts -> AWAITING_PAYMENT; courier can release even before sender pays escrow!
+        DeliveryOrderResponse awaitingEscrow = deliveryService.acceptOrder(orderId, runnerId);
+        assertThat(awaitingEscrow.status()).isEqualTo(OrderStatus.AWAITING_PAYMENT);
+        DeliveryOrderResponse releasedUnpaid = deliveryService.releaseOrder(orderId, runnerId);
+        assertThat(releasedUnpaid.status()).isEqualTo(OrderStatus.SEARCHING_RUNNER);
+        assertThat(releasedUnpaid.runnerId()).isNull();
+
+        // Courier accepts again & sender funds escrow -> ASSIGNED
         deliveryService.acceptOrder(orderId, runnerId);
+        deliveryService.confirmEscrowPayment(orderId);
+        lockedEscrowOrderIds.add(orderId);
         publishedEvents.clear();
 
         // Non-assigned runner cannot release someone else's order
@@ -1126,8 +1181,9 @@ class DeliveryServiceTest {
             assertThat(ev.runnerId()).isNull();
         });
 
-        // Once accepted again and arrived at pickup, IN_TRANSIT, or DELIVERED, release is blocked with 409 CONFLICT
-        deliveryService.acceptOrder(orderId, runnerId);
+        // Once accepted again (with escrow already locked -> straight to ASSIGNED) and arrived at pickup, release is blocked with 409
+        DeliveryOrderResponse reaccepted = deliveryService.acceptOrder(orderId, runnerId);
+        assertThat(reaccepted.status()).isEqualTo(OrderStatus.ASSIGNED);
         deliveryService.arriveAtPickup(orderId, runnerId, new GeoLocationRequest(6.5179, 3.3967));
         assertThatThrownBy(() -> deliveryService.releaseOrder(orderId, runnerId))
                 .isInstanceOf(DomainException.class)
@@ -1183,5 +1239,71 @@ class DeliveryServiceTest {
                 .isInstanceOf(DomainException.class)
                 .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.CONFLICT))
                 .hasMessageContaining("Corridor trip");
+    }
+
+    @Test
+    void inFlightEscrowConfirmationAfterCourierReleaseAndSenderCancelDuringAwaitingPaymentWorkSafely() {
+        // 1. Sender cancels while ON_DEMAND AWAITING_PAYMENT (courier matched, unpaid) -> CANCELLED + terminal tracking event
+        OrderCreatedResponse unpaidMatched = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "Library Gate", "Main Gate",
+                6.5179, 3.3967, 6.5180, 3.3968,
+                "Ama", "+233241114401", "Unpaid matched cancel",
+                PaymentMode.ESCROW, true
+        ));
+        UUID unpaidId = unpaidMatched.order().id();
+        deliveryService.acceptOrder(unpaidId, runnerId);
+        publishedEvents.clear();
+
+        DeliveryOrderResponse cancelledUnpaid = deliveryService.cancelOrder(
+                unpaidId, new AuthenticatedUser(senderId, UserRole.CUSTOMER, campusId, "+233240000000"));
+        assertThat(cancelledUnpaid.status()).isEqualTo(OrderStatus.CANCELLED);
+        assertThat(publishedEvents).contains(new OrderCancelledEvent(unpaidId));
+        assertThat(publishedEvents).anyMatch(e -> e instanceof OrderTrackingStateChangedEvent ev
+                && ev.orderId().equals(unpaidId) && ev.isTerminal());
+
+        // 2. Admin strict confirmEscrowPaymentStrict rejects unmatched SEARCHING_RUNNER
+        OrderCreatedResponse inFlightOrder = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "Library Gate", "Main Gate",
+                6.5179, 3.3967, 6.5180, 3.3968,
+                "Kojo", "+233241114402", "In-flight MoMo race",
+                PaymentMode.ESCROW, true
+        ));
+        UUID inFlightId = inFlightOrder.order().id();
+        assertThatThrownBy(() -> deliveryService.confirmEscrowPaymentStrict(inFlightId))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.CONFLICT));
+
+        // 3. Courier accepts -> AWAITING_PAYMENT -> Courier releases -> SEARCHING_RUNNER, then in-flight Paystack completes
+        deliveryService.acceptOrder(inFlightId, runnerId);
+        deliveryService.releaseOrder(inFlightId, runnerId);
+        publishedEvents.clear();
+
+        Instant paidAt = Instant.now().plusSeconds(600);
+        DeliveryService raceService = new DeliveryService(
+                orderRepository,
+                identityFacade,
+                new DefaultDeliveryPricingAdapter(),
+                settlementPort,
+                new BCryptPasswordEncoder(),
+                publishedEvents::add,
+                false,
+                10L,
+                30L,
+                60L,
+                Clock.fixed(paidAt, ZoneOffset.UTC)
+        );
+        DeliveryOrderResponse confirmedAfterRelease = raceService.confirmEscrowPayment(inFlightId);
+        lockedEscrowOrderIds.add(inFlightId);
+        assertThat(confirmedAfterRelease.status()).isEqualTo(OrderStatus.SEARCHING_RUNNER);
+        assertThat(orders.get(inFlightId).getUpdatedAt()).isEqualTo(paidAt);
+        // Must NOT emit premature OrderAssignedEvent or duplicate OrderReadyForDispatchEvent
+        assertThat(publishedEvents).isEmpty();
+
+        // Replacement courier accepting afterward goes straight to ASSIGNED without charging sender twice
+        DeliveryOrderResponse replacementAccepted = deliveryService.acceptOrder(inFlightId, runnerId);
+        assertThat(replacementAccepted.status()).isEqualTo(OrderStatus.ASSIGNED);
+        assertThat(replacementAccepted.runnerId()).isEqualTo(runnerId);
     }
 }
