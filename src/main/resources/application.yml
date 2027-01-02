@@ -110,6 +110,7 @@ digiyac:
   dispatch:
     search-timeout-minutes: ${DIGIYAC_DISPATCH_SEARCH_TIMEOUT_MINUTES:10}
     payment-timeout-minutes: ${DIGIYAC_DISPATCH_PAYMENT_TIMEOUT_MINUTES:30}
+    pickup-timeout-minutes: ${DIGIYAC_DISPATCH_PICKUP_TIMEOUT_MINUTES:60}
   paystack:
     secret-key: ${PAYSTACK_SECRET_KEY:}
     webhook-secret: ${PAYSTACK_WEBHOOK_SECRET:}

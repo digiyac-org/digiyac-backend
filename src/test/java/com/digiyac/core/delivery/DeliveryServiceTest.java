@@ -13,6 +13,7 @@ import com.digiyac.core.delivery.dto.PublicTrackingResponse;
 import com.digiyac.core.delivery.entity.DeliveryOrderEntity;
 import com.digiyac.core.delivery.event.OrderCancelledEvent;
 import com.digiyac.core.delivery.event.OrderReadyForDispatchEvent;
+import com.digiyac.core.delivery.event.OrderReleasedByRunnerEvent;
 import com.digiyac.core.delivery.event.OrderTrackingStateChangedEvent;
 import com.digiyac.core.delivery.port.ActiveRunnerOrderView;
 import com.digiyac.core.delivery.port.DeliverySettlementPort;
@@ -861,5 +862,326 @@ class DeliveryServiceTest {
         assertThat(orders.get(corridor.order().id()).getStatus()).isEqualTo(OrderStatus.ASSIGNED);
         assertThat(trackedService.trackByCode(corridor.order().trackingCode()).liveCourier()).isNull();
         assertThat(trackedService.findActiveOrdersForRunner(runnerId)).isEmpty();
+    }
+
+    @Test
+    void expireStaleOrdersExpiresAbandonedPrePickupOnDemandOrdersAndProtectsFreshInTransitAndCorridor() {
+        OrderCreatedResponse staleAssignedCash = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "Main Gate", "Hostel A",
+                6.5179, 3.3967, 6.5185, 3.3972,
+                "Ama", "+233241112201", "Lunch",
+                PaymentMode.PAY_ON_DELIVERY, true
+        ));
+        deliveryService.acceptOrder(staleAssignedCash.order().id(), runnerId);
+
+        OrderCreatedResponse staleAssignedEscrow = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "Library", "Hostel B",
+                6.5179, 3.3967, 6.5185, 3.3972,
+                "Kojo", "+233241112202", "Books",
+                PaymentMode.ESCROW, true
+        ));
+        UUID assignedEscrowId = staleAssignedEscrow.order().id();
+        deliveryService.confirmEscrowPayment(assignedEscrowId);
+        lockedEscrowOrderIds.add(assignedEscrowId);
+        deliveryService.acceptOrder(assignedEscrowId, runnerId);
+
+        OrderCreatedResponse staleArrivedEscrow = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "Library", "Hostel C",
+                6.5179, 3.3967, 6.5185, 3.3972,
+                "Esi", "+233241112203", "Charger",
+                PaymentMode.ESCROW, true
+        ));
+        UUID arrivedEscrowId = staleArrivedEscrow.order().id();
+        deliveryService.confirmEscrowPayment(arrivedEscrowId);
+        lockedEscrowOrderIds.add(arrivedEscrowId);
+        deliveryService.acceptOrder(arrivedEscrowId, runnerId);
+        deliveryService.arriveAtPickup(arrivedEscrowId, runnerId, new GeoLocationRequest(6.5179, 3.3967));
+
+        OrderCreatedResponse inTransitEscrow = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "Library", "Hostel D",
+                6.5179, 3.3967, 6.5185, 3.3972,
+                "Yaw", "+233241112204", "Parcel in transit",
+                PaymentMode.ESCROW, true
+        ));
+        UUID inTransitId = inTransitEscrow.order().id();
+        deliveryService.confirmEscrowPayment(inTransitId);
+        lockedEscrowOrderIds.add(inTransitId);
+        deliveryService.acceptOrder(inTransitId, runnerId);
+        deliveryService.arriveAtPickup(inTransitId, runnerId, new GeoLocationRequest(6.5179, 3.3967));
+        deliveryService.confirmPickup(
+                inTransitId, runnerId, new ConfirmPickupRequest("https://cdn.digiyac.gh/p.jpg", inTransitEscrow.pickupCode()));
+
+        OrderCreatedResponse corridorAssigned = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "Takoradi", "Accra",
+                4.9091, -1.7564, 5.6037, -0.1870,
+                "Abena", "+233241112205", "Inter-city bag",
+                PaymentMode.ESCROW, true
+        ));
+        UUID corridorId = corridorAssigned.order().id();
+        orders.get(corridorId).attachCorridorTrip(UUID.randomUUID(), ParcelSize.SMALL_BOX, runnerId);
+        deliveryService.confirmEscrowPayment(corridorId);
+        lockedEscrowOrderIds.add(corridorId);
+
+        // Pre-pickup ESCROW order whose escrow is not locked stays CANCELLED (not REFUNDED)
+        OrderCreatedResponse unlockedEscrowAssigned = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "Library", "Hostel E",
+                6.5179, 3.3967, 6.5185, 3.3972,
+                "Kofi", "+233241112206", "Folder",
+                PaymentMode.ESCROW, true
+        ));
+        UUID unlockedEscrowId = unlockedEscrowAssigned.order().id();
+        deliveryService.confirmEscrowPayment(unlockedEscrowId);
+        deliveryService.acceptOrder(unlockedEscrowId, runnerId);
+
+        // Optimistic-lock contention during pre-pickup expiry skips safely without publishing events
+        OrderCreatedResponse contendingAssigned = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "Library", "Hostel F",
+                6.5179, 3.3967, 6.5185, 3.3972,
+                "Ekow", "+233241112207", "Keys",
+                PaymentMode.PAY_ON_DELIVERY, true
+        ));
+        UUID contendingId = contendingAssigned.order().id();
+        deliveryService.acceptOrder(contendingId, runnerId);
+        failOnSaveAndFlushIds.add(contendingId);
+
+        // DELIVERED and DISPUTED orders must never expire
+        OrderCreatedResponse deliveredOrder = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "Library", "Hostel G",
+                6.5179, 3.3967, 6.5180, 3.3968,
+                "Mansa", "+233241112208", "Delivered parcel",
+                PaymentMode.PAY_ON_DELIVERY, true
+        ));
+        UUID deliveredId = deliveredOrder.order().id();
+        deliveryService.acceptOrder(deliveredId, runnerId);
+        deliveryService.arriveAtPickup(deliveredId, runnerId, new GeoLocationRequest(6.5179, 3.3967));
+        deliveryService.confirmPickup(
+                deliveredId, runnerId, new ConfirmPickupRequest("https://cdn.digiyac.gh/p.jpg", deliveredOrder.pickupCode()));
+        deliveryService.arriveAtDropoff(deliveredId, runnerId, new GeoLocationRequest(6.5180, 3.3968));
+        deliveryService.completeDelivery(deliveredId, runnerId, new CompleteDeliveryRequest(deliveredOrder.deliveryOtp()));
+
+        OrderCreatedResponse disputedOrder = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "Library", "Hostel H",
+                6.5179, 3.3967, 6.5180, 3.3968,
+                "Nana", "+233241112209", "Disputed parcel",
+                PaymentMode.PAY_ON_DELIVERY, true
+        ));
+        UUID disputedId = disputedOrder.order().id();
+        deliveryService.acceptOrder(disputedId, runnerId);
+        deliveryService.arriveAtPickup(disputedId, runnerId, new GeoLocationRequest(6.5179, 3.3967));
+        deliveryService.confirmPickup(
+                disputedId, runnerId, new ConfirmPickupRequest("https://cdn.digiyac.gh/p.jpg", disputedOrder.pickupCode()));
+        deliveryService.disputeOrder(
+                disputedId,
+                new AuthenticatedUser(senderId, UserRole.CUSTOMER, campusId, "+233240000000"),
+                new DisputeOrderRequest("Missing item")
+        );
+
+        publishedEvents.clear();
+
+        // 45 minutes later (< 60m pickup timeout): nothing expires
+        DeliveryService fortyFiveMinutesLater = new DeliveryService(
+                orderRepository,
+                identityFacade,
+                new DefaultDeliveryPricingAdapter(),
+                settlementPort,
+                new BCryptPasswordEncoder(),
+                publishedEvents::add,
+                false,
+                10L,
+                30L,
+                60L,
+                Clock.fixed(Instant.now().plusSeconds(45 * 60L), ZoneOffset.UTC)
+        );
+        assertThat(fortyFiveMinutesLater.expireStaleOrders()).isZero();
+        assertThat(publishedEvents).isEmpty();
+
+        // 65 minutes later (> 60m pickup timeout): only non-contending ON_DEMAND ASSIGNED & ARRIVED_PICKUP expire
+        DeliveryService sixtyFiveMinutesLater = new DeliveryService(
+                orderRepository,
+                identityFacade,
+                new DefaultDeliveryPricingAdapter(),
+                settlementPort,
+                new BCryptPasswordEncoder(),
+                publishedEvents::add,
+                false,
+                10L,
+                30L,
+                60L,
+                Clock.fixed(Instant.now().plusSeconds(65 * 60L), ZoneOffset.UTC)
+        );
+        assertThat(sixtyFiveMinutesLater.expireStaleOrders()).isEqualTo(4);
+
+        assertThat(orders.get(staleAssignedCash.order().id()).getStatus()).isEqualTo(OrderStatus.CANCELLED);
+        assertThat(orders.get(staleAssignedCash.order().id()).getRunnerId()).isEqualTo(runnerId);
+        assertThat(orders.get(assignedEscrowId).getStatus()).isEqualTo(OrderStatus.REFUNDED);
+        assertThat(orders.get(arrivedEscrowId).getStatus()).isEqualTo(OrderStatus.REFUNDED);
+        assertThat(orders.get(unlockedEscrowId).getStatus()).isEqualTo(OrderStatus.CANCELLED);
+        assertThat(refundedOrderIds).containsExactlyInAnyOrder(assignedEscrowId, arrivedEscrowId);
+
+        // IN_TRANSIT, CORRIDOR_TRIP, DELIVERED, and DISPUTED orders must never auto-expire
+        assertThat(orders.get(inTransitId).getStatus()).isEqualTo(OrderStatus.IN_TRANSIT);
+        assertThat(orders.get(corridorId).getStatus()).isEqualTo(OrderStatus.ASSIGNED);
+        assertThat(orders.get(deliveredId).getStatus()).isEqualTo(OrderStatus.DELIVERED);
+        assertThat(orders.get(disputedId).getStatus()).isEqualTo(OrderStatus.DISPUTED);
+
+        assertThat(publishedEvents).contains(
+                new OrderCancelledEvent(staleAssignedCash.order().id()),
+                new OrderCancelledEvent(assignedEscrowId),
+                new OrderCancelledEvent(arrivedEscrowId),
+                new OrderCancelledEvent(unlockedEscrowId)
+        );
+        assertThat(publishedEvents).doesNotContain(new OrderCancelledEvent(contendingId));
+        assertThat(publishedEvents)
+                .filteredOn(OrderTrackingStateChangedEvent.class::isInstance)
+                .map(OrderTrackingStateChangedEvent.class::cast)
+                .allMatch(OrderTrackingStateChangedEvent::isTerminal)
+                .extracting(OrderTrackingStateChangedEvent::orderId)
+                .containsExactlyInAnyOrder(
+                        staleAssignedCash.order().id(), assignedEscrowId, arrivedEscrowId, unlockedEscrowId);
+    }
+
+    @Test
+    void releaseOrderReturnsAssignedOnDemandOrderToDispatchWithoutRefundingEscrowAndEnforcesGuards() {
+        OrderCreatedResponse created = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "Library Gate", "Main Gate",
+                6.5179, 3.3967, 6.5180, 3.3968,
+                "Ama", "+233241113301", "Documents",
+                PaymentMode.ESCROW, true
+        ));
+        UUID orderId = created.order().id();
+        deliveryService.confirmEscrowPayment(orderId);
+        lockedEscrowOrderIds.add(orderId);
+
+        // SEARCHING_RUNNER (unassigned) rejects release with 403 (not assigned courier)
+        assertThatThrownBy(() -> deliveryService.releaseOrder(orderId, runnerId))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.FORBIDDEN));
+
+        deliveryService.acceptOrder(orderId, runnerId);
+        publishedEvents.clear();
+
+        // Non-assigned runner cannot release someone else's order
+        UUID otherRunner = UUID.randomUUID();
+        assertThatThrownBy(() -> deliveryService.releaseOrder(orderId, otherRunner))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.FORBIDDEN));
+
+        // Suspended assigned runner is rejected with 403
+        runnerSuspended = true;
+        assertThatThrownBy(() -> deliveryService.releaseOrder(orderId, runnerId))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.FORBIDDEN));
+        runnerSuspended = false;
+
+        // Optimistic-lock failure on saveAndFlush propagates before any event is published
+        failOnSaveAndFlushIds.add(orderId);
+        assertThatThrownBy(() -> deliveryService.releaseOrder(orderId, runnerId))
+                .isInstanceOf(ObjectOptimisticLockingFailureException.class);
+        assertThat(publishedEvents).isEmpty();
+        failOnSaveAndFlushIds.remove(orderId);
+        // Restore entity state after simulated rollback on in-memory map
+        orders.get(orderId).assignRunner(runnerId);
+
+        // Assigned runner releases back to SEARCHING_RUNNER with refreshed updatedAt and escrow intact
+        Instant releasedAt = Instant.now().plusSeconds(300);
+        DeliveryService releaseService = new DeliveryService(
+                orderRepository,
+                identityFacade,
+                new DefaultDeliveryPricingAdapter(),
+                settlementPort,
+                new BCryptPasswordEncoder(),
+                publishedEvents::add,
+                false,
+                10L,
+                30L,
+                60L,
+                Clock.fixed(releasedAt, ZoneOffset.UTC)
+        );
+        DeliveryOrderResponse released = releaseService.releaseOrder(orderId, runnerId);
+        assertThat(released.status()).isEqualTo(OrderStatus.SEARCHING_RUNNER);
+        assertThat(released.runnerId()).isNull();
+        assertThat(orders.get(orderId).getUpdatedAt()).isEqualTo(releasedAt);
+        assertThat(refundedOrderIds).doesNotContain(orderId);
+
+        assertThat(publishedEvents).hasSize(2);
+        assertThat(publishedEvents.get(0)).isInstanceOfSatisfying(OrderReleasedByRunnerEvent.class, ev -> {
+            assertThat(ev.orderId()).isEqualTo(orderId);
+            assertThat(ev.runnerId()).isEqualTo(runnerId);
+            assertThat(ev.dispatchEvent()).isNotNull();
+            assertThat(ev.dispatchEvent().orderId()).isEqualTo(orderId);
+        });
+        assertThat(publishedEvents.get(1)).isInstanceOfSatisfying(OrderTrackingStateChangedEvent.class, ev -> {
+            assertThat(ev.orderId()).isEqualTo(orderId);
+            assertThat(ev.status()).isEqualTo(OrderStatus.SEARCHING_RUNNER);
+            assertThat(ev.runnerId()).isNull();
+        });
+
+        // Once accepted again and arrived at pickup, IN_TRANSIT, or DELIVERED, release is blocked with 409 CONFLICT
+        deliveryService.acceptOrder(orderId, runnerId);
+        deliveryService.arriveAtPickup(orderId, runnerId, new GeoLocationRequest(6.5179, 3.3967));
+        assertThatThrownBy(() -> deliveryService.releaseOrder(orderId, runnerId))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.CONFLICT))
+                .hasMessageContaining("before arriving at pickup");
+
+        deliveryService.confirmPickup(
+                orderId, runnerId, new ConfirmPickupRequest("https://cdn.digiyac.gh/p.jpg", created.pickupCode()));
+        assertThatThrownBy(() -> deliveryService.releaseOrder(orderId, runnerId))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.CONFLICT));
+
+        deliveryService.arriveAtDropoff(orderId, runnerId, new GeoLocationRequest(6.5180, 3.3968));
+        deliveryService.completeDelivery(orderId, runnerId, new CompleteDeliveryRequest(created.deliveryOtp()));
+        assertThatThrownBy(() -> deliveryService.releaseOrder(orderId, runnerId))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.CONFLICT));
+
+        // DISPUTED order also blocks release with 409 CONFLICT
+        OrderCreatedResponse disputed = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "Library Gate", "Main Gate",
+                6.5179, 3.3967, 6.5180, 3.3968,
+                "Esi", "+233241113303", "Parcel",
+                PaymentMode.PAY_ON_DELIVERY, true
+        ));
+        UUID disputedId = disputed.order().id();
+        deliveryService.acceptOrder(disputedId, runnerId);
+        deliveryService.arriveAtPickup(disputedId, runnerId, new GeoLocationRequest(6.5179, 3.3967));
+        deliveryService.confirmPickup(
+                disputedId, runnerId, new ConfirmPickupRequest("https://cdn.digiyac.gh/p.jpg", disputed.pickupCode()));
+        deliveryService.disputeOrder(
+                disputedId,
+                new AuthenticatedUser(senderId, UserRole.CUSTOMER, campusId, "+233240000000"),
+                new DisputeOrderRequest("Damaged")
+        );
+        assertThatThrownBy(() -> deliveryService.releaseOrder(disputedId, runnerId))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.CONFLICT));
+
+        // Corridor trip in ASSIGNED cannot be released to on-demand dispatch
+        OrderCreatedResponse corridor = deliveryService.createOrder(senderId, new CreateDeliveryOrderRequest(
+                campusId, null, null,
+                "Takoradi", "Accra",
+                4.9091, -1.7564, 5.6037, -0.1870,
+                "Kojo", "+233241113302", "Inter-city parcel",
+                PaymentMode.ESCROW, true
+        ));
+        UUID corridorId = corridor.order().id();
+        orders.get(corridorId).attachCorridorTrip(UUID.randomUUID(), ParcelSize.SMALL_BOX, runnerId);
+        deliveryService.confirmEscrowPayment(corridorId);
+        assertThatThrownBy(() -> deliveryService.releaseOrder(corridorId, runnerId))
+                .isInstanceOf(DomainException.class)
+                .satisfies(ex -> assertThat(((DomainException) ex).getStatus()).isEqualTo(HttpStatus.CONFLICT))
+                .hasMessageContaining("Corridor trip");
     }
 }
