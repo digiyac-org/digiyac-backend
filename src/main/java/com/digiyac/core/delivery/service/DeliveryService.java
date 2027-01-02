@@ -21,6 +21,7 @@ import com.digiyac.core.delivery.event.OrderCancelledEvent;
 import com.digiyac.core.delivery.event.OrderDeliveredEvent;
 import com.digiyac.core.delivery.event.OrderDisputedEvent;
 import com.digiyac.core.delivery.event.OrderReadyForDispatchEvent;
+import com.digiyac.core.delivery.event.OrderReleasedByRunnerEvent;
 import com.digiyac.core.delivery.event.OrderTrackingStateChangedEvent;
 import com.digiyac.core.delivery.port.ActiveRunnerOrderView;
 import com.digiyac.core.delivery.port.DeliveryChatOrderView;
@@ -88,6 +89,7 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
     private final boolean sandboxCheckoutEnabled;
     private final long searchTimeoutMinutes;
     private final long paymentTimeoutMinutes;
+    private final long pickupTimeoutMinutes;
     private final long telemetryMaxAgeSeconds;
     private final Clock clock;
 
@@ -112,6 +114,7 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
                 false,
                 10L,
                 30L,
+                60L,
                 DEFAULT_TELEMETRY_MAX_AGE_SECONDS,
                 Clock.systemUTC()
         );
@@ -131,6 +134,7 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
             @Value("${digiyac.payments.sandbox-checkout-enabled:false}") boolean sandboxCheckoutEnabled,
             @Value("${digiyac.dispatch.search-timeout-minutes:10}") long searchTimeoutMinutes,
             @Value("${digiyac.dispatch.payment-timeout-minutes:30}") long paymentTimeoutMinutes,
+            @Value("${digiyac.dispatch.pickup-timeout-minutes:60}") long pickupTimeoutMinutes,
             @Value("${digiyac.dispatch.telemetry-ttl-seconds:90}") long telemetryMaxAgeSeconds
     ) {
         this(
@@ -146,6 +150,7 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
                 sandboxCheckoutEnabled,
                 searchTimeoutMinutes,
                 paymentTimeoutMinutes,
+                pickupTimeoutMinutes,
                 telemetryMaxAgeSeconds,
                 Clock.systemUTC()
         );
@@ -170,12 +175,41 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
                 settlementPort,
                 passwordEncoder,
                 eventPublisher,
+                sandboxCheckoutEnabled,
+                searchTimeoutMinutes,
+                paymentTimeoutMinutes,
+                60L,
+                clock
+        );
+    }
+
+    public DeliveryService(
+            DeliveryOrderRepository orderRepository,
+            IdentityFacade identityFacade,
+            DeliveryPricingPort pricingPort,
+            DeliverySettlementPort settlementPort,
+            PasswordEncoder passwordEncoder,
+            ApplicationEventPublisher eventPublisher,
+            boolean sandboxCheckoutEnabled,
+            long searchTimeoutMinutes,
+            long paymentTimeoutMinutes,
+            long pickupTimeoutMinutes,
+            Clock clock
+    ) {
+        this(
+                orderRepository,
+                identityFacade,
+                pricingPort,
+                settlementPort,
+                passwordEncoder,
+                eventPublisher,
                 () -> null,
                 () -> null,
                 null,
                 sandboxCheckoutEnabled,
                 searchTimeoutMinutes,
                 paymentTimeoutMinutes,
+                pickupTimeoutMinutes,
                 DEFAULT_TELEMETRY_MAX_AGE_SECONDS,
                 clock
         );
@@ -204,6 +238,7 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
                 false,
                 10L,
                 30L,
+                60L,
                 DEFAULT_TELEMETRY_MAX_AGE_SECONDS,
                 clock
         );
@@ -234,6 +269,7 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
                 false,
                 10L,
                 30L,
+                60L,
                 telemetryMaxAgeSeconds,
                 clock
         );
@@ -252,6 +288,7 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
             boolean sandboxCheckoutEnabled,
             long searchTimeoutMinutes,
             long paymentTimeoutMinutes,
+            long pickupTimeoutMinutes,
             long telemetryMaxAgeSeconds,
             Clock clock
     ) {
@@ -267,6 +304,7 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
         this.sandboxCheckoutEnabled = sandboxCheckoutEnabled;
         this.searchTimeoutMinutes = Math.max(1L, searchTimeoutMinutes);
         this.paymentTimeoutMinutes = Math.max(1L, paymentTimeoutMinutes);
+        this.pickupTimeoutMinutes = Math.max(1L, pickupTimeoutMinutes);
         this.telemetryMaxAgeSeconds = Math.max(15L, telemetryMaxAgeSeconds);
         this.clock = clock;
     }
@@ -368,6 +406,7 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
         Instant now = clock.instant();
         Instant searchCutoff = now.minusSeconds(searchTimeoutMinutes * 60L);
         Instant paymentCutoff = now.minusSeconds(paymentTimeoutMinutes * 60L);
+        Instant pickupCutoff = now.minusSeconds(pickupTimeoutMinutes * 60L);
 
         int expired = 0;
         List<DeliveryOrderEntity> staleSearching = orderRepository
@@ -387,10 +426,23 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
                 expired++;
             }
         }
+
+        // Expire abandoned pre-pickup ON_DEMAND orders (ASSIGNED / ARRIVED_PICKUP with no pickup progress)
+        for (OrderStatus prePickupStatus : List.of(OrderStatus.ASSIGNED, OrderStatus.ARRIVED_PICKUP)) {
+            List<DeliveryOrderEntity> stalePrePickup = orderRepository
+                    .findByFulfillmentModeAndStatusAndUpdatedAtBefore(
+                            FulfillmentMode.ON_DEMAND, prePickupStatus, pickupCutoff);
+            for (DeliveryOrderEntity candidate : stalePrePickup) {
+                if (expireSingleOrder(candidate.getId(), prePickupStatus, pickupCutoff)) {
+                    expired++;
+                }
+            }
+        }
         return expired;
     }
 
     private boolean expireSingleOrder(UUID orderId, OrderStatus expectedStatus, Instant cutoff) {
+        final OrderTrackingStateChangedEvent[] trackingEventHolder = new OrderTrackingStateChangedEvent[1];
         boolean cancelled;
         try {
             cancelled = runInRequiresNew(() -> {
@@ -400,22 +452,27 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
                         || fresh.getStatus() != expectedStatus) {
                     return false;
                 }
-                Instant relevantTimestamp = expectedStatus == OrderStatus.SEARCHING_RUNNER
-                        ? fresh.getUpdatedAt()
-                        : fresh.getCreatedAt();
+                Instant relevantTimestamp = expectedStatus == OrderStatus.AWAITING_PAYMENT
+                        ? fresh.getCreatedAt()
+                        : fresh.getUpdatedAt();
                 if (relevantTimestamp == null || !relevantTimestamp.isBefore(cutoff)) {
                     return false;
                 }
-                fresh.cancel();
-                orderRepository.saveAndFlush(fresh);
+                if (expectedStatus == OrderStatus.ASSIGNED || expectedStatus == OrderStatus.ARRIVED_PICKUP) {
+                    fresh.expireAbandonedBeforePickup(clock.instant());
+                } else {
+                    fresh.cancel();
+                }
+                fresh = orderRepository.saveAndFlush(fresh);
                 if (fresh.getPaymentMode() == PaymentMode.ESCROW
                         && settlementPort.refundEscrowIfLocked(
                                 fresh.getId(),
                                 fresh.getRequesterId(),
                                 Money.ofMinor(fresh.getDeliveryFeeMinor(), fresh.getCurrency()))) {
                     fresh.markRefunded();
-                    orderRepository.saveAndFlush(fresh);
+                    fresh = orderRepository.saveAndFlush(fresh);
                 }
+                trackingEventHolder[0] = buildTrackingStateChangedEvent(fresh, false);
                 return true;
             });
         } catch (ObjectOptimisticLockingFailureException | DomainException ex) {
@@ -424,6 +481,9 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
 
         if (cancelled) {
             eventPublisher.publishEvent(new OrderCancelledEvent(orderId));
+            if (trackingEventHolder[0] != null) {
+                eventPublisher.publishEvent(trackingEventHolder[0]);
+            }
         }
         return cancelled;
     }
@@ -457,6 +517,21 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
         DeliveryOrderEntity saved = orderRepository.save(order);
         eventPublisher.publishEvent(new OrderAssignedEvent(saved.getId(), saved.getTrackingCode(), runnerId));
         publishTrackingStateChangedIfTracked(saved);
+        return DeliveryOrderResponse.from(saved);
+    }
+
+    @Transactional
+    public DeliveryOrderResponse releaseOrder(UUID orderId, UUID runnerId) {
+        DeliveryOrderEntity order = requireAssignedRunnerOrder(orderId, runnerId);
+        order.releaseByRunner(clock.instant());
+        DeliveryOrderEntity saved = orderRepository.saveAndFlush(order);
+        // Single AFTER_COMMIT release event atomically records the decline before re-dispatching.
+        eventPublisher.publishEvent(new OrderReleasedByRunnerEvent(
+                saved.getId(),
+                runnerId,
+                toOpenDispatchView(saved).toDispatchEvent()
+        ));
+        publishTrackingStateChangedIfTracked(saved, true);
         return DeliveryOrderResponse.from(saved);
     }
 
@@ -713,10 +788,26 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
     }
 
     private void publishTrackingStateChangedIfTracked(DeliveryOrderEntity order) {
-        if (order.getFulfillmentMode() != FulfillmentMode.ON_DEMAND || order.getRunnerId() == null) {
-            return;
+        publishTrackingStateChangedIfTracked(order, false);
+    }
+
+    private void publishTrackingStateChangedIfTracked(DeliveryOrderEntity order, boolean allowUnassigned) {
+        OrderTrackingStateChangedEvent event = buildTrackingStateChangedEvent(order, allowUnassigned);
+        if (event != null) {
+            eventPublisher.publishEvent(event);
         }
-        eventPublisher.publishEvent(new OrderTrackingStateChangedEvent(
+    }
+
+    private static OrderTrackingStateChangedEvent buildTrackingStateChangedEvent(
+            DeliveryOrderEntity order, boolean allowUnassigned
+    ) {
+        if (order == null || order.getFulfillmentMode() != FulfillmentMode.ON_DEMAND) {
+            return null;
+        }
+        if (!allowUnassigned && order.getRunnerId() == null) {
+            return null;
+        }
+        return new OrderTrackingStateChangedEvent(
                 order.getId(),
                 order.getTrackingCode(),
                 order.getRequesterId(),
@@ -729,7 +820,7 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
                 order.getDropoffLng(),
                 order.getArrivedDropoffAt(),
                 order.getVersion()
-        ));
+        );
     }
 
     @Override

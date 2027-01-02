@@ -223,6 +223,32 @@ public class DeliveryOrderEntity {
         this.updatedAt = Instant.now();
     }
 
+    public void releaseByRunner(Instant now) {
+        if (this.fulfillmentMode != FulfillmentMode.ON_DEMAND) {
+            throw DomainException.conflict("Corridor trip bookings cannot be released to on-demand dispatch");
+        }
+        if (this.status != OrderStatus.ASSIGNED) {
+            throw DomainException.conflict("Order can only be released before arriving at pickup");
+        }
+        Instant ts = now != null ? now : Instant.now();
+        this.runnerId = null;
+        this.status = OrderStatus.SEARCHING_RUNNER;
+        this.updatedAt = ts;
+    }
+
+    public void expireAbandonedBeforePickup(Instant now) {
+        if (this.fulfillmentMode != FulfillmentMode.ON_DEMAND) {
+            throw DomainException.conflict("Only on-demand deliveries can auto-expire before pickup");
+        }
+        if (this.status != OrderStatus.ASSIGNED && this.status != OrderStatus.ARRIVED_PICKUP) {
+            throw DomainException.conflict("Order cannot expire before pickup from status " + this.status);
+        }
+        Instant ts = now != null ? now : Instant.now();
+        this.status = OrderStatus.CANCELLED;
+        this.cancelledAt = ts;
+        this.updatedAt = ts;
+    }
+
     public void markArrivedAtPickup() {
         if (this.status != OrderStatus.ASSIGNED) {
             throw DomainException.conflict("Order must be ASSIGNED before arriving at pickup");

@@ -7,6 +7,7 @@ import com.digiyac.core.delivery.PaymentMode;
 import com.digiyac.core.delivery.event.OrderAssignedEvent;
 import com.digiyac.core.delivery.event.OrderCancelledEvent;
 import com.digiyac.core.delivery.event.OrderReadyForDispatchEvent;
+import com.digiyac.core.delivery.event.OrderReleasedByRunnerEvent;
 import com.digiyac.core.delivery.event.OrderTrackingStateChangedEvent;
 import com.digiyac.core.delivery.port.ActiveRunnerOrderView;
 import com.digiyac.core.delivery.port.DeliveryDispatchPort;
@@ -28,7 +29,13 @@ import com.digiyac.core.identity.UserSummary;
 import com.digiyac.core.wallet.WalletFacade;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.http.HttpStatus;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.event.TransactionalEventListenerFactory;
+import org.springframework.transaction.support.AbstractPlatformTransactionManager;
+import org.springframework.transaction.support.DefaultTransactionStatus;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.lang.reflect.Proxy;
 import java.time.Clock;
@@ -429,5 +436,130 @@ class DispatchServiceTest {
         currentInstant.set(currentInstant.get().plusSeconds(61));
         dispatchService.recordTelemetry(
                 noisyRunner, new RunnerPresenceRequest(ttuId, 4.9050, -1.7600));
+    }
+
+    @Test
+    void releaseByRunnerExcludesReleasingCourierFromImmediateRedispatchAndClearsTrackingPin() {
+        UUID requester = UUID.randomUUID();
+        UUID courierA = UUID.randomUUID();
+        UUID courierB = UUID.randomUUID();
+        UUID orderId = UUID.randomUUID();
+
+        transportModes.put(courierA, TransportMode.BIKE);
+        transportModes.put(courierB, TransportMode.BIKE);
+        onlineRunners.put(courierA, new NearbyRunner(courierA, 50.0, 4.9090, -1.7564));
+        onlineRunners.put(courierB, new NearbyRunner(courierB, 180.0, 4.9080, -1.7570));
+
+        OrderReadyForDispatchEvent dispatchEvent = new OrderReadyForDispatchEvent(
+                orderId, "DGY-REL001", ttuId, requester,
+                "Library Gate", "Main Gate", "Parcel",
+                4.9091, -1.7564, 900.0, PaymentMode.ESCROW, 700L
+        );
+
+        // Seed a pre-existing active offer for orderId (to courierA) so we prove release purges stale offers
+        dispatchService.onOrderReadyForDispatch(dispatchEvent);
+        assertThat(dispatchService.listActiveOffersForRunner(courierA)).hasSize(1);
+        pushedOffers.clear();
+
+        // Courier A releases the order -> single atomic event clears stale offers, declines A, dispatches wave to B
+        dispatchService.onOrderReleasedByRunner(new OrderReleasedByRunnerEvent(orderId, courierA, dispatchEvent));
+        dispatchService.onOrderTrackingStateChanged(new OrderTrackingStateChangedEvent(
+                orderId, "DGY-REL001", requester, null,
+                FulfillmentMode.ON_DEMAND, OrderStatus.SEARCHING_RUNNER,
+                4.9091, -1.7564, 4.9001, -1.7660, null, 2L
+        ));
+
+        assertThat(publishedTrackingUpdates).hasSize(1);
+        OrderTrackingUpdateResponse cleared = publishedTrackingUpdates.getFirst();
+        assertThat(cleared.orderId()).isEqualTo(orderId);
+        assertThat(cleared.status()).isEqualTo(OrderStatus.SEARCHING_RUNNER);
+        assertThat(cleared.lat()).isNull();
+        assertThat(cleared.lng()).isNull();
+        assertThat(cleared.etaMinutes()).isNull();
+
+        assertThat(pushedOffers).hasSize(1);
+        assertThat(pushedOffers.getFirst().runnerId()).isEqualTo(courierB);
+        assertThat(dispatchService.listActiveOffersForRunner(courierA)).isEmpty();
+        assertThat(dispatchService.listActiveOffersForRunner(courierB)).hasSize(1);
+
+        // Late in-flight telemetry from releasing courierA does NOT flicker a stale pin on the sender's map
+        activeRunnerOrders.add(new ActiveRunnerOrderView(
+                orderId, "DGY-REL001", requester, courierA,
+                FulfillmentMode.ON_DEMAND, OrderStatus.ASSIGNED,
+                4.9091, -1.7564, 4.9001, -1.7660, null
+        ));
+        dispatchService.recordTelemetry(
+                courierA, new RunnerPresenceRequest(ttuId, 4.9090, -1.7564, 90.0, 4.0));
+        assertThat(publishedTrackingUpdates).hasSize(1);
+    }
+
+    @Test
+    void transactionalEventListenersSuppressDispatchOnRollbackAndFireAfterCommit() {
+        UUID requester = UUID.randomUUID();
+        UUID courierA = UUID.randomUUID();
+        UUID courierB = UUID.randomUUID();
+        UUID orderId = UUID.randomUUID();
+
+        transportModes.put(courierA, TransportMode.BIKE);
+        transportModes.put(courierB, TransportMode.BIKE);
+        onlineRunners.put(courierA, new NearbyRunner(courierA, 50.0, 4.9090, -1.7564));
+        onlineRunners.put(courierB, new NearbyRunner(courierB, 180.0, 4.9080, -1.7570));
+
+        OrderReadyForDispatchEvent dispatchEvent = new OrderReadyForDispatchEvent(
+                orderId, "DGY-TX001", ttuId, requester,
+                "Library Gate", "Main Gate", "Parcel",
+                4.9091, -1.7564, 900.0, PaymentMode.ESCROW, 700L
+        );
+
+        AbstractPlatformTransactionManager txManager = new AbstractPlatformTransactionManager() {
+            @Override protected Object doGetTransaction() { return new Object(); }
+            @Override protected void doBegin(Object transaction, TransactionDefinition definition) {}
+            @Override protected void doCommit(DefaultTransactionStatus status) {}
+            @Override protected void doRollback(DefaultTransactionStatus status) {}
+        };
+        TransactionTemplate txTemplate = new TransactionTemplate(txManager);
+
+        try (AnnotationConfigApplicationContext ctx = new AnnotationConfigApplicationContext()) {
+            ctx.register(TransactionalEventListenerFactory.class);
+            ctx.registerBean(DispatchService.class, () -> dispatchService);
+            ctx.refresh();
+
+            // 1. Rolled-back transaction must produce ZERO pushed offers, ZERO tracking broadcasts, ZERO state mutations
+            assertThatThrownBy(() -> txTemplate.executeWithoutResult(status -> {
+                ctx.publishEvent(new OrderReleasedByRunnerEvent(orderId, courierA, dispatchEvent));
+                ctx.publishEvent(new OrderTrackingStateChangedEvent(
+                        orderId, "DGY-TX001", requester, null,
+                        FulfillmentMode.ON_DEMAND, OrderStatus.SEARCHING_RUNNER,
+                        4.9091, -1.7564, 4.9001, -1.7660, null, 2L
+                ));
+                throw new RuntimeException("Simulated optimistic-lock rollback");
+            })).hasMessageContaining("Simulated optimistic-lock rollback");
+
+            assertThat(pushedOffers).isEmpty();
+            assertThat(publishedTrackingUpdates).isEmpty();
+            assertThat(dispatchService.listActiveOffersForRunner(courierA)).isEmpty();
+            assertThat(dispatchService.listActiveOffersForRunner(courierB)).isEmpty();
+
+            // 2. Committed transaction fires AFTER_COMMIT, declines courierA, clears pin, and offers ONLY to courierB
+            txTemplate.executeWithoutResult(status -> {
+                ctx.publishEvent(new OrderReleasedByRunnerEvent(orderId, courierA, dispatchEvent));
+                ctx.publishEvent(new OrderTrackingStateChangedEvent(
+                        orderId, "DGY-TX001", requester, null,
+                        FulfillmentMode.ON_DEMAND, OrderStatus.SEARCHING_RUNNER,
+                        4.9091, -1.7564, 4.9001, -1.7660, null, 2L
+                ));
+                // Before commit completes, nothing has fired yet
+                assertThat(pushedOffers).isEmpty();
+                assertThat(publishedTrackingUpdates).isEmpty();
+            });
+
+            assertThat(pushedOffers).hasSize(1);
+            assertThat(pushedOffers.getFirst().runnerId()).isEqualTo(courierB);
+            assertThat(dispatchService.listActiveOffersForRunner(courierA)).isEmpty();
+            assertThat(dispatchService.listActiveOffersForRunner(courierB)).hasSize(1);
+            assertThat(publishedTrackingUpdates).hasSize(1);
+            assertThat(publishedTrackingUpdates.getFirst().status()).isEqualTo(OrderStatus.SEARCHING_RUNNER);
+            assertThat(publishedTrackingUpdates.getFirst().lat()).isNull();
+        }
     }
 }

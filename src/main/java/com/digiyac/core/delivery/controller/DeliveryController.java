@@ -95,6 +95,17 @@ public class DeliveryController {
         return ApiResponse.ok("Order assigned", deliveryService.acceptOrder(orderId, currentUser.userId()));
     }
 
+    @PostMapping("/{orderId}/release")
+    public ApiResponse<DeliveryOrderResponse> release(
+            @PathVariable UUID orderId,
+            @AuthenticationPrincipal AuthenticatedUser currentUser
+    ) {
+        return ApiResponse.ok(
+                "Order released back to dispatch",
+                deliveryService.releaseOrder(orderId, currentUser.userId())
+        );
+    }
+
     @PostMapping("/{orderId}/arrive-pickup")
     public ApiResponse<DeliveryOrderResponse> arrivePickup(
             @PathVariable UUID orderId,

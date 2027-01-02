@@ -9,6 +9,7 @@ import com.digiyac.core.delivery.event.OrderCancelledEvent;
 import com.digiyac.core.delivery.event.OrderDeliveredEvent;
 import com.digiyac.core.delivery.event.OrderDisputedEvent;
 import com.digiyac.core.delivery.event.OrderReadyForDispatchEvent;
+import com.digiyac.core.delivery.event.OrderReleasedByRunnerEvent;
 import com.digiyac.core.delivery.event.OrderTrackingStateChangedEvent;
 import com.digiyac.core.delivery.port.ActiveRunnerOrderView;
 import com.digiyac.core.delivery.port.DeliveryDispatchPort;
@@ -32,7 +33,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.context.event.EventListener;
 import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -69,6 +69,7 @@ public class DispatchService {
     private static final long RATE_LIMIT_WINDOW_MILLIS = 60_000L;
     private static final int MAX_TRACKED_RUNNERS = 10_000;
     private static final long TERMINAL_GUARD_TTL_SECONDS = 300L;
+    private static final long RELEASE_TELEMETRY_GUARD_TTL_SECONDS = 30L;
     private static final int MAX_TERMINAL_GUARDS = 10_000;
 
     private final IdentityFacade identityFacade;
@@ -86,6 +87,7 @@ public class DispatchService {
     private final Map<UUID, Set<UUID>> declinedRunnersByOrderId = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, Deque<Long>> telemetryRateBuckets = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, Instant> recentlyTerminatedOrders = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Instant> recentlyReleasedRunnerOrders = new ConcurrentHashMap<>();
 
     @Autowired
     public DispatchService(
@@ -312,7 +314,9 @@ public class DispatchService {
         }
         evictExpiredTerminalGuards(now);
         for (ActiveRunnerOrderView order : activeOrders) {
-            if (!order.isLiveTrackingActive() || recentlyTerminatedOrders.containsKey(order.orderId())) {
+            if (!order.isLiveTrackingActive()
+                    || recentlyTerminatedOrders.containsKey(order.orderId())
+                    || isRecentlyReleasedForRunner(order.orderId(), order.runnerId(), now)) {
                 continue;
             }
             EtaCalculator.EtaEstimate estimate = order.estimateEta(telemetry, now);
@@ -344,16 +348,48 @@ public class DispatchService {
         return new RunnerPresenceResponse(runnerId, universityId, false, false, null);
     }
 
-    @EventListener
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void onOrderReadyForDispatch(OrderReadyForDispatchEvent event) {
+        if (event == null || event.orderId() == null || recentlyTerminatedOrders.containsKey(event.orderId())) {
+            return;
+        }
         openOrdersById.put(event.orderId(), event);
         declinedRunnersByOrderId.putIfAbsent(event.orderId(), ConcurrentHashMap.newKeySet());
         dispatchWave(event);
     }
 
-    @EventListener
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void onOrderAssigned(OrderAssignedEvent event) {
+        if (event == null || event.orderId() == null) {
+            return;
+        }
         clearOrder(event.orderId());
+        if (event.runnerId() != null) {
+            recentlyReleasedRunnerOrders.remove(releaseGuardKey(event.orderId(), event.runnerId()));
+        }
+    }
+
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    public void onOrderReleasedByRunner(OrderReleasedByRunnerEvent event) {
+        if (event == null || event.orderId() == null) {
+            return;
+        }
+        Instant now = clock.instant();
+        evictExpiredTerminalGuards(now);
+        if (recentlyTerminatedOrders.containsKey(event.orderId())) {
+            return;
+        }
+        activeOffersById.values().removeIf(offer -> offer.orderId().equals(event.orderId()));
+        if (event.runnerId() != null) {
+            declinedRunnersByOrderId
+                    .computeIfAbsent(event.orderId(), ignored -> ConcurrentHashMap.newKeySet())
+                    .add(event.runnerId());
+            recordReleaseTelemetryGuard(event.orderId(), event.runnerId(), now);
+        }
+        if (event.dispatchEvent() != null) {
+            openOrdersById.put(event.orderId(), event.dispatchEvent());
+            dispatchWave(event.dispatchEvent());
+        }
     }
 
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
@@ -385,6 +421,17 @@ public class DispatchService {
             clearOrder(event.orderId());
             recordTerminalOrderGuard(event.orderId(), now);
             if (publisher != null) {
+                publisher.publishTrackingUpdate(
+                        event.orderId(),
+                        event.requesterId(),
+                        OrderTrackingUpdateResponse.cleared(
+                                event.orderId(), event.trackingCode(), event.status(), now)
+                );
+            }
+            return;
+        }
+        if (event.status() == OrderStatus.SEARCHING_RUNNER) {
+            if (publisher != null && !recentlyTerminatedOrders.containsKey(event.orderId())) {
                 publisher.publishTrackingUpdate(
                         event.orderId(),
                         event.requesterId(),
@@ -466,9 +513,33 @@ public class DispatchService {
         recentlyTerminatedOrders.put(orderId, now);
     }
 
+    private void recordReleaseTelemetryGuard(UUID orderId, UUID runnerId, Instant now) {
+        if (orderId == null || runnerId == null) {
+            return;
+        }
+        if (recentlyReleasedRunnerOrders.size() >= MAX_TERMINAL_GUARDS) {
+            recentlyReleasedRunnerOrders.clear();
+        }
+        recentlyReleasedRunnerOrders.put(releaseGuardKey(orderId, runnerId), now);
+    }
+
+    private boolean isRecentlyReleasedForRunner(UUID orderId, UUID runnerId, Instant now) {
+        if (orderId == null || runnerId == null) {
+            return false;
+        }
+        Instant releasedAt = recentlyReleasedRunnerOrders.get(releaseGuardKey(orderId, runnerId));
+        return releasedAt != null && !releasedAt.isBefore(now.minusSeconds(RELEASE_TELEMETRY_GUARD_TTL_SECONDS));
+    }
+
+    private static String releaseGuardKey(UUID orderId, UUID runnerId) {
+        return orderId + ":" + runnerId;
+    }
+
     private void evictExpiredTerminalGuards(Instant now) {
         Instant cutoff = now.minusSeconds(TERMINAL_GUARD_TTL_SECONDS);
         recentlyTerminatedOrders.entrySet().removeIf(entry -> entry.getValue().isBefore(cutoff));
+        Instant releaseCutoff = now.minusSeconds(RELEASE_TELEMETRY_GUARD_TTL_SECONDS);
+        recentlyReleasedRunnerOrders.entrySet().removeIf(entry -> entry.getValue().isBefore(releaseCutoff));
     }
 
     @Scheduled(fixedDelayString = "${digiyac.dispatch.wave-sweep-ms:10000}")
