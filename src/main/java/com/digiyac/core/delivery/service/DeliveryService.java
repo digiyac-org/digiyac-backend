@@ -374,11 +374,23 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
     @Transactional(noRollbackFor = DomainException.class)
     public DeliveryOrderResponse confirmEscrowPayment(UUID orderId) {
         DeliveryOrderEntity order = requireOrder(orderId);
-        order.confirmEscrowPayment();
-        DeliveryOrderEntity saved = orderRepository.save(order);
-        if (saved.getStatus() == OrderStatus.SEARCHING_RUNNER) {
-            publishReadyForDispatch(saved);
+        OrderStatus previousStatus = order.getStatus();
+        order.confirmEscrowPayment(clock.instant());
+        DeliveryOrderEntity saved = orderRepository.saveAndFlush(order);
+        publishPostEscrowEvents(previousStatus, saved);
+        return DeliveryOrderResponse.from(saved);
+    }
+
+    @Transactional
+    public DeliveryOrderResponse confirmEscrowPaymentStrict(UUID orderId) {
+        DeliveryOrderEntity order = requireOrder(orderId);
+        if (order.getStatus() != OrderStatus.AWAITING_PAYMENT) {
+            throw DomainException.conflict("Order is not awaiting escrow payment");
         }
+        OrderStatus previousStatus = order.getStatus();
+        order.confirmEscrowPayment(clock.instant());
+        DeliveryOrderEntity saved = orderRepository.saveAndFlush(order);
+        publishPostEscrowEvents(previousStatus, saved);
         return DeliveryOrderResponse.from(saved);
     }
 
@@ -394,10 +406,27 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
         if (order.getFulfillmentMode() != FulfillmentMode.ON_DEMAND) {
             throw DomainException.conflict("Escrow checkout is only available for on-demand delivery orders");
         }
-        order.confirmEscrowPayment();
-        DeliveryOrderEntity saved = orderRepository.save(order);
-        publishReadyForDispatch(saved);
+        if (order.getStatus() != OrderStatus.AWAITING_PAYMENT) {
+            throw DomainException.conflict("Escrow payment can only be completed after a courier accepts");
+        }
+        OrderStatus previousStatus = order.getStatus();
+        order.confirmEscrowPayment(clock.instant());
+        DeliveryOrderEntity saved = orderRepository.saveAndFlush(order);
+        publishPostEscrowEvents(previousStatus, saved);
         return DeliveryOrderResponse.from(saved);
+    }
+
+    private void publishPostEscrowEvents(OrderStatus previousStatus, DeliveryOrderEntity saved) {
+        if (previousStatus == OrderStatus.AWAITING_PAYMENT && saved.getStatus() == OrderStatus.ASSIGNED) {
+            if (saved.getFulfillmentMode() == FulfillmentMode.ON_DEMAND && saved.getRunnerId() != null) {
+                eventPublisher.publishEvent(
+                        new OrderAssignedEvent(saved.getId(), saved.getTrackingCode(), saved.getRunnerId()));
+            }
+            publishTrackingStateChangedIfTracked(saved);
+        } else if (previousStatus == OrderStatus.AWAITING_PAYMENT
+                && saved.getStatus() == OrderStatus.SEARCHING_RUNNER) {
+            publishReadyForDispatch(saved);
+        }
     }
 
     @Scheduled(fixedDelayString = "${digiyac.dispatch.expiry-sweep-ms:60000}")
@@ -419,7 +448,7 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
         }
 
         List<DeliveryOrderEntity> staleUnpaid = orderRepository
-                .findByFulfillmentModeAndStatusAndCreatedAtBefore(
+                .findByFulfillmentModeAndStatusAndUpdatedAtBefore(
                         FulfillmentMode.ON_DEMAND, OrderStatus.AWAITING_PAYMENT, paymentCutoff);
         for (DeliveryOrderEntity candidate : staleUnpaid) {
             if (expireSingleOrder(candidate.getId(), OrderStatus.AWAITING_PAYMENT, paymentCutoff)) {
@@ -452,9 +481,9 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
                         || fresh.getStatus() != expectedStatus) {
                     return false;
                 }
-                Instant relevantTimestamp = expectedStatus == OrderStatus.AWAITING_PAYMENT
-                        ? fresh.getCreatedAt()
-                        : fresh.getUpdatedAt();
+                Instant relevantTimestamp = fresh.getUpdatedAt() != null
+                        ? fresh.getUpdatedAt()
+                        : fresh.getCreatedAt();
                 if (relevantTimestamp == null || !relevantTimestamp.isBefore(cutoff)) {
                     return false;
                 }
@@ -513,10 +542,14 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
                     "Cash deliveries are locked until your outstanding commission balance is settled");
         }
 
-        order.assignRunner(runnerId);
-        DeliveryOrderEntity saved = orderRepository.save(order);
+        boolean requiresEscrowPayment = order.getPaymentMode() == PaymentMode.ESCROW
+                && !settlementPort.isEscrowLocked(order.getId());
+        order.assignRunner(runnerId, requiresEscrowPayment, clock.instant());
+        DeliveryOrderEntity saved = orderRepository.saveAndFlush(order);
         eventPublisher.publishEvent(new OrderAssignedEvent(saved.getId(), saved.getTrackingCode(), runnerId));
-        publishTrackingStateChangedIfTracked(saved);
+        if (saved.getStatus() == OrderStatus.ASSIGNED) {
+            publishTrackingStateChangedIfTracked(saved);
+        }
         return DeliveryOrderResponse.from(saved);
     }
 
@@ -705,9 +738,16 @@ public class DeliveryService implements DeliveryDispatchPort, DeliveryChatPort {
     public List<DeliveryOrderResponse> myActiveRunnerOrders(UUID runnerId) {
         return orderRepository.findByRunnerIdAndStatusInOrderByCreatedAtDesc(
                         runnerId,
-                        List.of(OrderStatus.ASSIGNED, OrderStatus.ARRIVED_PICKUP, OrderStatus.IN_TRANSIT)
+                        List.of(
+                                OrderStatus.AWAITING_PAYMENT,
+                                OrderStatus.ASSIGNED,
+                                OrderStatus.ARRIVED_PICKUP,
+                                OrderStatus.IN_TRANSIT
+                        )
                 )
                 .stream()
+                .filter(o -> o.getStatus() != OrderStatus.AWAITING_PAYMENT
+                        || o.getFulfillmentMode() == FulfillmentMode.ON_DEMAND)
                 .map(DeliveryOrderResponse::from)
                 .toList();
     }

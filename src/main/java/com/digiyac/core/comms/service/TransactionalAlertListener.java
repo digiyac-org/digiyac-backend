@@ -1,5 +1,6 @@
 package com.digiyac.core.comms.service;
 
+import com.digiyac.core.delivery.OrderStatus;
 import com.digiyac.core.delivery.event.OrderAssignedEvent;
 import com.digiyac.core.delivery.event.OrderDeliveredEvent;
 import com.digiyac.core.delivery.event.OrderDisputedEvent;
@@ -86,10 +87,37 @@ public class TransactionalAlertListener {
             return;
         }
         String code = event.trackingCode() == null ? "" : event.trackingCode();
+        OrderAlertContext ctx;
+        try {
+            ctx = loadAlertContext(event.orderId());
+        } catch (RuntimeException ex) {
+            log.warn("Transactional delivery alert skipped for order {}: {}", event.orderId(), ex.getClass().getSimpleName());
+            return;
+        }
+        if (ctx == null || ctx.requester() == null) {
+            return;
+        }
+        if (ctx.status() == OrderStatus.AWAITING_PAYMENT) {
+            String checkoutUrl = notificationBridge.getAppBaseUrl() + "/checkout/" + event.orderId();
+            dispatchAlert(
+                    event.orderId(),
+                    ctx.requester(),
+                    "Courier matched for " + code,
+                    "DIGIYAC: A verified courier accepted parcel " + code
+                            + ". Confirm escrow payment to start pickup: " + checkoutUrl
+            );
+            return;
+        }
+        if (ctx.status() != OrderStatus.ASSIGNED
+                && ctx.status() != OrderStatus.ARRIVED_PICKUP
+                && ctx.status() != OrderStatus.IN_TRANSIT) {
+            return;
+        }
         String trackingUrl = notificationBridge.getAppBaseUrl() + "/d/"
                 + URLEncoder.encode(code, StandardCharsets.UTF_8);
-        notifyRequesterForOrder(
+        dispatchAlert(
                 event.orderId(),
+                ctx.requester(),
                 "Courier assigned for " + code,
                 "DIGIYAC: A verified courier is on the way for parcel " + code
                         + ". Track live: " + trackingUrl
@@ -124,17 +152,23 @@ public class TransactionalAlertListener {
         );
     }
 
+    private record OrderAlertContext(UserSummary requester, OrderStatus status) {}
+
     private void notifyRequesterForOrder(UUID orderId, String subject, String body) {
-        UserSummary requester;
+        OrderAlertContext ctx;
         try {
-            requester = loadRequester(orderId);
+            ctx = loadAlertContext(orderId);
         } catch (RuntimeException ex) {
             log.warn("Transactional delivery alert skipped for order {}: {}", orderId, ex.getClass().getSimpleName());
             return;
         }
-        if (requester == null) {
+        if (ctx == null || ctx.requester() == null) {
             return;
         }
+        dispatchAlert(orderId, ctx.requester(), subject, body);
+    }
+
+    private void dispatchAlert(UUID orderId, UserSummary requester, String subject, String body) {
         Runnable task = () -> {
             try {
                 notificationBridge.sendTransactionalAlert(requester.email(), requester.phone(), subject, body);
@@ -153,19 +187,19 @@ public class TransactionalAlertListener {
         }
     }
 
-    private UserSummary loadRequester(UUID orderId) {
+    private OrderAlertContext loadAlertContext(UUID orderId) {
         DeliveryChatPort chatPort = deliveryChatPortProvider != null ? deliveryChatPortProvider.getIfAvailable() : null;
         IdentityFacade identityFacade = identityFacadeProvider != null ? identityFacadeProvider.getIfAvailable() : null;
         if (chatPort == null || identityFacade == null) {
             return null;
         }
         if (readOnlyNewTx != null) {
-            return readOnlyNewTx.execute(status -> resolveRequester(chatPort, identityFacade, orderId));
+            return readOnlyNewTx.execute(status -> resolveAlertContext(chatPort, identityFacade, orderId));
         }
-        return resolveRequester(chatPort, identityFacade, orderId);
+        return resolveAlertContext(chatPort, identityFacade, orderId);
     }
 
-    private static UserSummary resolveRequester(
+    private static OrderAlertContext resolveAlertContext(
             DeliveryChatPort chatPort,
             IdentityFacade identityFacade,
             UUID orderId
@@ -174,6 +208,7 @@ public class TransactionalAlertListener {
         if (orderOpt.isEmpty() || orderOpt.get().requesterId() == null) {
             return null;
         }
-        return identityFacade.requireActiveUser(orderOpt.get().requesterId());
+        UserSummary requester = identityFacade.requireActiveUser(orderOpt.get().requesterId());
+        return requester != null ? new OrderAlertContext(requester, orderOpt.get().status()) : null;
     }
 }

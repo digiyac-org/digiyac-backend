@@ -36,6 +36,11 @@ public class WalletDeliverySettlementAdapter implements DeliverySettlementPort {
     }
 
     @Override
+    public boolean isEscrowLocked(UUID orderId) {
+        return ledgerService.isEscrowLocked(orderId);
+    }
+
+    @Override
     public boolean isCourierBlockedFromCashOrders(UUID runnerId, String currency) {
         return ledgerService.isCourierBlockedFromCashOrders(runnerId, currency);
     }

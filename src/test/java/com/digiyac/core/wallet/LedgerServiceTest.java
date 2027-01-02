@@ -230,11 +230,14 @@ class LedgerServiceTest {
         UUID senderId = UUID.randomUUID();
         Money fee = Money.ofMinor(4_500L, "GHS");
 
+        assertThat(ledgerService.isEscrowLocked(unlockedOrderId)).isFalse();
         assertThat(ledgerService.refundEscrowIfLocked(unlockedOrderId, senderId, fee)).isFalse();
         assertThat(entries).isEmpty();
 
         ledgerService.lockOrderEscrow("PAYSTACK_ESCROW:" + lockedOrderId, lockedOrderId, fee);
+        assertThat(ledgerService.isEscrowLocked(lockedOrderId)).isTrue();
         assertThat(ledgerService.refundEscrowIfLocked(lockedOrderId, senderId, fee)).isTrue();
+        assertThat(ledgerService.isEscrowLocked(lockedOrderId)).isFalse();
         assertThat(ledgerService.refundEscrowIfLocked(lockedOrderId, senderId, fee)).isFalse();
 
         assertThat(ledgerService.getPlatformFinanceSnapshot("GHS").escrowHeldMinor()).isZero();
@@ -251,7 +254,9 @@ class LedgerServiceTest {
         Money fee = Money.ofMinor(5_000L, "GHS");
 
         ledgerService.lockOrderEscrow("LOCK:" + settledOrderId, settledOrderId, fee);
+        assertThat(ledgerService.isEscrowLocked(settledOrderId)).isTrue();
         ledgerService.settleOrderDelivery(settledOrderId, runnerId, PaymentMode.ESCROW, fee, 2000);
+        assertThat(ledgerService.isEscrowLocked(settledOrderId)).isFalse();
         int entriesAfterSettle = entries.size();
         int postingsAfterSettle = postings.size();
 
